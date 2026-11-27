@@ -98,6 +98,17 @@ def cmd_verify(args):
     return EXIT_OK if ok else EXIT_FAIL
 
 
+def _parse_limit(value):
+    """``--limit 50`` or ``--limit infinite`` (unbounded)."""
+    text = str(value).strip().lower()
+    if text in ("infinite", "inf", "unlimited", "all", "∞", "-1"):
+        return float("inf")
+    try:
+        return int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--limit 需要整数，或 infinite 表示不限")
+
+
 def _session_hint(exc):
     """Keep the real reason (no ticket / zse-ck gate / revoked) instead of a generic line."""
     reason = getattr(exc, "message", "") or str(exc)
@@ -321,6 +332,9 @@ def cmd_content(args):
         return EXIT_FAIL
     detail = " ".join(f"{k}={v}" for k, v in summary["per_kind"].items())
     print(f"共 {summary['items']} 条（{detail}）")
+    for kind, cap in (summary.get("capped") or {}).items():
+        print(f"  提示: {kind} 没有时间字段，默认只取 {cap} 条（用 --limit infinite 可全量）",
+              file=sys.stderr)
     if summary.get("files"):
         for kind, path in summary["files"].items():
             print(f"  {kind:22s} -> {path}")
@@ -417,7 +431,7 @@ def build_parser():
     act = sub.add_parser("activities", parents=[common], help="抓取用户动态历史（可续爬、可导出 JSONL）")
     act.add_argument("user", help="用户 url_token，如 zhihuadmin 或主页 /people/<token>")
     act.add_argument("--out", help="导出 JSONL 路径；不给则逐行打印")
-    act.add_argument("--limit", type=int, default=None, help="最多抓多少条")
+    act.add_argument("--limit", type=_parse_limit, default=None, help="最多抓多少条；infinite 表示不限")
     act.add_argument("--page-size", type=int, default=20)
     act.add_argument("--since", help="起始时间（更早的停止），如 2023-01-01")
     act.add_argument("--until", help="结束时间（更晚的跳过）")
@@ -442,7 +456,12 @@ def build_parser():
         help="逗号分隔，或 all。可选：answers,articles,pins,questions,zvideos,"
              "collections,column-contributions,followees",
     )
-    q.add_argument("--limit", type=int, default=None, help="每个类型最多多少条")
+    q.add_argument(
+        "--limit",
+        type=_parse_limit,
+        default=None,
+        help="每个类型最多多少条；infinite 表示不限（默认：无时间字段的类型只取 10 条）",
+    )
     q.add_argument("--page-size", type=int, default=20)
     q.add_argument("--since", help="起始时间，如 2023-01-01")
     q.add_argument("--until", help="结束时间")

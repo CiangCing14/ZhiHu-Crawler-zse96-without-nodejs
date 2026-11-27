@@ -51,6 +51,25 @@ MEMBER_LISTS = {
 #: every kind ``content`` knows how to crawl
 MEMBER_KINDS = tuple(MEMBER_LISTS)
 
+#: The timestamp field each profile list actually carries (``None`` = no time at all).
+TIME_FIELDS = {
+    "answers": "created_time",
+    "articles": "created",
+    "pins": "created",
+    "questions": "created",
+    "zvideos": "published_at",
+    "collections": "created_time",
+    "column-contributions": "updated",
+    "followees": None,
+    "activities": "created_time",
+}
+
+
+#: Kinds whose rows carry no timestamp at all: ``--since``/``--until`` cannot stop
+#: them, so they stop after this many rows unless ``--limit infinite`` is given.
+NO_TIME_KINDS = frozenset(k for k, f in TIME_FIELDS.items() if f is None)
+NO_TIME_LIMIT = 10
+
 MEMBER_CONTENT_INCLUDE = (
     "data[*].created_time,updated_time,voteup_count,comment_count,excerpt,title,"
     "question,url,author"
@@ -555,7 +574,7 @@ class ZhihuClient:
                     handled += 1
                     continue
                 seen.add(key)
-                created = created_ts(item)
+                created = created_ts(item, "activities")
                 if boundary is not None and isinstance(created, int) and created <= boundary:
                     stop = True
                     break
@@ -623,6 +642,8 @@ class ZhihuClient:
         if kind not in MEMBER_LISTS:
             raise ValueError(f"unknown kind {kind!r}; expected one of {sorted(MEMBER_LISTS)}")
         path_tpl, params, tab = MEMBER_LISTS[kind]
+        if kwargs.get("limit") is None and kind in NO_TIME_KINDS:
+            kwargs["limit"] = NO_TIME_LIMIT
         params = dict(params or {})
         if params.get("include") is None and "include" in params:
             params["include"] = MEMBER_CONTENT_INCLUDE
@@ -637,7 +658,11 @@ class ZhihuClient:
         if kind == "pins":
             try:
                 yield from self._iter_paged(
-                    path, params=params, referer=f"{API_HOST}/people/{url_token}/{tab}", **kwargs
+                    path,
+                    params=params,
+                    referer=f"{API_HOST}/people/{url_token}/{tab}",
+                    kind=kind,
+                    **kwargs,
                 )
             except ZhihuError as exc:
                 if exc.status != 404:
@@ -645,6 +670,7 @@ class ZhihuClient:
                 yield from self._iter_paged(
                     f"/api/v4/members/{url_token}/pins",
                     referer=f"{API_HOST}/people/{url_token}/{tab}",
+                    kind=kind,
                     **kwargs,
                 )
             return
@@ -652,6 +678,7 @@ class ZhihuClient:
             path,
             params=params,
             referer=f"{API_HOST}/people/{url_token}/{tab}",
+            kind=kind,
             unwrap=unwrap,
             **kwargs,
         )
@@ -660,6 +687,7 @@ class ZhihuClient:
         self,
         path,
         params=None,
+        kind=None,
         page_size=20,
         limit=None,
         since=None,
@@ -726,7 +754,7 @@ class ZhihuClient:
                     handled += 1
                     continue
                 seen.add(key)
-                created = created_ts(item)
+                created = created_ts(item, kind)
                 if boundary is not None and isinstance(created, int) and created <= boundary:
                     stop = True
                     break
@@ -811,6 +839,11 @@ class ZhihuClient:
                 "items": total,
                 "per_kind": per_kind,
                 "files": files,
+                "capped": {
+                    kind: NO_TIME_LIMIT
+                    for kind in kinds
+                    if kind in NO_TIME_KINDS and kwargs.get("limit") is None
+                },
             }
 
         if not out_path:
@@ -969,18 +1002,29 @@ def _write_json(path, payload):
     os.replace(tmp, path)
 
 
-def created_ts(item):
-    """``created_time`` (activities/answers) or ``created`` (articles/pins), as int."""
-    value = (
-        item.get("created_time")
-        or item.get("created")
-        or item.get("updated_time")
-        or item.get("updated")
-    )
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+def created_ts(item, kind=None):
+    """Creation time of a row, read from the field that kind documents.
+
+    ``questions``/``articles``/``pins`` use ``created``, ``zvideos`` uses
+    ``published_at``, answers/collections use ``created_time``; anything else
+    falls back to scanning the usual names (and to ``updated`` for repos).
+    """
+    item = item or {}
+    field = TIME_FIELDS.get(kind) if kind else None
+    if field and item.get(field) is not None:
+        try:
+            return int(item[field])
+        except (TypeError, ValueError):
+            return None
+    for name in ("created_time", "created", "published_at", "updated_time", "updated"):
+        value = item.get(name)
+        if value in (None, ""):
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def _clean_text(value):
@@ -992,7 +1036,7 @@ def _clean_text(value):
 def summarize_member_item(kind, item):
     """Uniform row for answers / articles / pins / questions / zvideos / ..."""
     item = item or {}
-    created = created_ts(item)
+    created = created_ts(item, kind)
     text = ""
     if kind == "pins":
         blocks = item.get("content") if isinstance(item.get("content"), list) else []

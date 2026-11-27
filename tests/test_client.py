@@ -632,6 +632,44 @@ class MomentsTests(unittest.TestCase):
         )
 
 
+class TimeFieldTests(unittest.TestCase):
+    """Each kind reads the timestamp field its API actually returns."""
+
+    def test_documented_fields(self):
+        from zhihu_zse96.client import TIME_FIELDS, created_ts
+
+        self.assertEqual(TIME_FIELDS["zvideos"], "published_at")
+        self.assertEqual(TIME_FIELDS["questions"], "created")
+        self.assertEqual(TIME_FIELDS["answers"], "created_time")
+        self.assertEqual(TIME_FIELDS["articles"], "created")
+        self.assertEqual(TIME_FIELDS["pins"], "created")
+        self.assertIsNone(TIME_FIELDS["followees"])
+
+        # a row carrying several timestamps must be read with its own kind's field
+        row = {"created": 1000, "published_at": 2000, "created_time": 3000, "updated": 4000}
+        self.assertEqual(created_ts(row, "questions"), 1000)
+        self.assertEqual(created_ts(row, "zvideos"), 2000)
+        self.assertEqual(created_ts(row, "answers"), 3000)
+        self.assertEqual(created_ts(row, "column-contributions"), 4000)
+        self.assertIsNone(created_ts({"id": "x"}, "followees"))
+
+    def test_no_time_kinds_derived(self):
+        from zhihu_zse96.client import NO_TIME_KINDS
+
+        self.assertEqual(set(NO_TIME_KINDS), {"followees"})
+
+
+class LimitParsingTests(unittest.TestCase):
+    def test_infinite_spellings(self):
+        from zhihu_zse96.cli import _parse_limit
+
+        for text in ("infinite", "INF", "unlimited", "all", "-1"):
+            self.assertEqual(_parse_limit(text), float("inf"))
+        self.assertEqual(_parse_limit("50"), 50)
+        with self.assertRaises(Exception):
+            _parse_limit("abc")
+
+
 class SessionDefaultsTests(unittest.TestCase):
     def test_session_path_defaults_instead_of_none(self):
         from zhihu_zse96.session import DEFAULT_PATH
@@ -805,6 +843,46 @@ class MemberListsTests(unittest.TestCase):
             self.assertTrue(contrib["url"].startswith("https://www.zhihu.com/column/c_"))
             self.assertEqual(contrib["contributions_count"], 3)
             self.assertIsInstance(first("questions")["created_time"], int)
+            self.assertIsInstance(first("zvideos")["created_time"], int, "published_at -> created_time")
+
+    def test_no_time_kind_is_capped_at_ten_unless_infinite(self):
+        many = [
+            {"id": f"u{i}", "url_token": f"user-{i}", "name": f"关注的人 {i}"} for i in range(25)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(**kw):
+                client = ZhihuClient(
+                    session_path=os.path.join(tmp, "s.json"),
+                    transport=FakeTransport(followees=many),
+                    session=ZhihuSession.from_cookie_input(COOKIE),
+                    polite_delay=0,
+                    autosave=False,
+                )
+                return client.export_member_content(
+                    USER, kinds=("followees",), outdir=os.path.join(tmp, "r"), **kw
+                )
+
+            default = run()
+            self.assertEqual(default["per_kind"]["followees"], 10)
+            self.assertEqual(default["capped"], {"followees": 10})
+
+            everything = run(limit=float("inf"))
+            self.assertEqual(everything["per_kind"]["followees"], 25)
+            self.assertEqual(everything["capped"], {})
+
+            explicit = run(limit=3)
+            self.assertEqual(explicit["per_kind"]["followees"], 3)
+            self.assertEqual(explicit["capped"], {})
+
+    def test_since_stops_timed_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            outdir = os.path.join(tmp, "r")
+            summary = client.export_member_content(
+                USER, kinds=("questions", "zvideos"), outdir=outdir, since=1700000000
+            )
+            # questions are 2024 (keep), zvideos 2021 (cut)
+            self.assertEqual(summary["per_kind"], {"questions": len(QUESTIONS), "zvideos": 0})
 
     def test_unknown_kind_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -175,6 +175,11 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   | `column-contributions` | `/api/v4/members/<t>/column-contributions?limit&offset` |
   | `followees` | `/api/v4/members/<t>/followees?limit&offset` |
 
+  **无时间字段的类别默认只取 10 条**：`followees` 没有任何时间戳，`--since/--until`
+  对它无从下手，所以默认停在 10 条（CLI 会打一行提示）；要全量就显式写
+  `--limit infinite`。这样 `--kinds all --since ...` 能正常收尾，不会被关注列表拖成
+  几千条的漫游。`zvideos` 用 `published_at` 当创建时间，属于有时间的一类。
+
   `column-contributions` 的每行是 `{"column": {...}, "contributions_count": n}`，
   客户端会自动铺平成专栏对象；`followees` 没有时间，`created_time` 为 `null`，
   用 `url_token` / `name` 标识；`collections` 的 `created_time` 是收藏夹创建时间。
@@ -284,6 +289,8 @@ r(b)  : n[0..3] = b 的大端 32 位字
 | `questions` / `zvideos` / `collections` / `followees` | 通过（各 4 / 1 / 5 / 10 条） |
 | `column-contributions`（verycool） | 通过，5 条专栏，`column` 已铺平 |
 | `content --outdir result --kinds all --limit 10` | 通过，8 个文件共 50 行 |
+| `--kinds followees`（无 limit） | 通过，10 条 + 提示；`--limit infinite` 对另一账号取满 82 条 |
+| `--kinds all --since 2026-11-01` | 通过，pins 37 条全部 ≥ 该日期，其余为空，followees 仍 10 条 |
 | 带过期 `__zse_ck` | 403 + `zh-zse-ck` 人机校验页；丢弃该 cookie 后放行 |
 
 签名层本身仍然只能声明为“与官方 JS 逐字节对齐”：带上真实 cookie 后服务端接受请求，
