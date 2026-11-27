@@ -125,8 +125,14 @@ python -m zhihu_zse96 activities zhihuadmin --out data/zhihuadmin.jsonl
 # 时间窗口：比 since 更早的自动停
 python -m zhihu_zse96 activities zhihuadmin --out data/a.jsonl --since 2023-01-01
 
-# 动态之外再抓回答/文章/想法，个人内容历史更完整
-python -m zhihu_zse96 content zhihuadmin --out data/content.jsonl --kinds answers,articles
+# 动态之外再抓各类内容；--outdir 让每个门类各写一个文件
+python -m zhihu_zse96 content gong-ge-cheng-52 --outdir result --kinds all --limit 10
+#   -> result/answers.jsonl  result/articles.jsonl  result/pins.jsonl
+#      result/questions.jsonl result/zvideos.jsonl result/collections.jsonl
+#      result/column-contributions.jsonl result/followees.jsonl
+
+# 合并成一个文件（带 kind 列）也可以
+python -m zhihu_zse96 content zhihuadmin --out data/content.jsonl --kinds answers,articles,pins
 ```
 
 ```python
@@ -156,6 +162,28 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   `--source v4` 只作对照。
 * 每页都重新签名（IV 随机）、`created_time` 去重、限速 `polite_delay`
   （默认 0.35s + 抖动）、写文件先落 `.part` 再原子改名。
+* 八个门类各走自己的接口（都按 `offset` 翻页，`paging.next` 决定下一页）：
+
+  | kind | 接口 |
+  | --- | --- |
+  | `answers` | `/api/v4/members/<t>/answers?include=...&limit&offset` |
+  | `articles` | `/api/v4/members/<t>/articles?include=...&limit&offset` |
+  | `pins` | `/api/v4/v2/pins/<t>/moments?limit&offset`（404 时退回 `/members/<t>/pins`） |
+  | `questions` | `/api/v4/members/<t>/questions?limit&offset` |
+  | `zvideos` | `/api/v4/members/<t>/zvideos?limit&offset` |
+  | `collections` | `/api/v4/people/<t>/collections?limit&offset` |
+  | `column-contributions` | `/api/v4/members/<t>/column-contributions?limit&offset` |
+  | `followees` | `/api/v4/members/<t>/followees?limit&offset` |
+
+  `column-contributions` 的每行是 `{"column": {...}, "contributions_count": n}`，
+  客户端会自动铺平成专栏对象；`followees` 没有时间，`created_time` 为 `null`，
+  用 `url_token` / `name` 标识；`collections` 的 `created_time` 是收藏夹创建时间。
+
+* **`answers`/`articles`/`questions`/`zvideos`/`pins` 这几条路由只要带上 `x-zse-93` 就回 403 `code=10003 请求参数异常，请升级客户端后重试`**
+  —— 与签名对不对无关（换成垃圾 `x-zse-96` 也一样，只发 93 不发 96 也一样），同一个 URL
+  不带签名头反而是 200。客户端因此按路径记住“该裸发”的接口：先按正常流程签一次，
+  一旦收到 10003 就丢掉 `x-zse-93`/`x-zse-96` 立刻重试，并把该路径加入 `_unsigned_paths`，
+  后续请求直接裸发。动态（v3 moments）和 `/api/v4/me` 仍然带签名，不受影响。
 * 摘要里 `url` 会从 `api.zhihu.com/answers/1` 改写成可点的
   `www.zhihu.com/answer/1`（文章 → `zhuanlan.zhihu.com/p/<id>`，想法 → `/pin/<id>`）；
   想法没有标题，用正文开头 60 字兜底。
@@ -249,7 +277,13 @@ r(b)  : n[0..3] = b 的大端 32 位字
 | 再跑一次（续爬） | 通过，追加 49 条，99 行 0 重复 |
 | `/api/v3/moments/<token>/activities` | 通过，7 条/页，`paging.next` 正常 |
 | `/api/v4/members/<token>/activities` | 200 但 `data` 恒为空（已弃用） |
-| `/api/v4/members/<token>/answers` | 403 `code=10003 请求参数异常，请升级客户端后重试` |
+| `/api/v4/members/<token>/answers` | 通过（带签名 10003，改裸发 200，`totals=100`） |
+| `/api/v4/members/<token>/articles` | 通过（同上，`totals=67`） |
+| `/api/v4/v2/pins/<token>/moments` | 通过（同上） |
+| `content --kinds answers,articles,pins --limit 10` | 通过，30 行、三类各 10 条、0 重复 |
+| `questions` / `zvideos` / `collections` / `followees` | 通过（各 4 / 1 / 5 / 10 条） |
+| `column-contributions`（verycool） | 通过，5 条专栏，`column` 已铺平 |
+| `content --outdir result --kinds all --limit 10` | 通过，8 个文件共 50 行 |
 | 带过期 `__zse_ck` | 403 + `zh-zse-ck` 人机校验页；丢弃该 cookie 后放行 |
 
 签名层本身仍然只能声明为“与官方 JS 逐字节对齐”：带上真实 cookie 后服务端接受请求，
@@ -262,8 +296,8 @@ r(b)  : n[0..3] = b 的大端 32 位字
   这也是接口唯一用到的形态。
 * 动态接口有深度上限：`/api/v3/moments/<token>/activities` 翻到很靠后时可能被截断，
   或要求更高的登录态；`content` 命令（回答/文章/想法）可用于补齐更久的历史。
-* `answers` / `articles` 接口当前返回 `10003 请求参数异常`（参数契约改过），
-  `content` 命令里的这两类会如实报错，动态（moments）不受影响。
+* `answers` / `articles` / `pins` 三条 v4 路由不接受 `x-zse-93`（回 `10003`），
+  客户端已改为自动裸发；若知乎以后改成“必须签名”，这条回退链会先把 10003 暴露出来。
 * 原始 VM 的明文截断规则对**非十六进制**字符串另有行为（例如含 `_`、`+` 的串会被
   截掉不同长度），本实现不复刻这条边缘路径。
 * 2026 年的知乎前端已叠加 `x-zst-81` / `__zse_ck` 等更晚的令牌：本项目实现的是文章

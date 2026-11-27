@@ -36,6 +36,21 @@ DEFAULT_UA = (
 ACTIVITY_INCLUDE = "data[*].actor,verb,created_time,target"
 
 #: ``include`` blob for answers / articles / pins (their own fields, no ``target``).
+#: kind -> (path template, extra query params, profile tab used as referer)
+MEMBER_LISTS = {
+    "answers": ("/api/v4/members/{t}/answers", {"include": None}, "answers"),
+    "articles": ("/api/v4/members/{t}/articles", {"include": None}, "posts"),
+    "pins": ("/api/v4/v2/pins/{t}/moments", None, "pins"),
+    "questions": ("/api/v4/members/{t}/questions", None, "questions"),
+    "zvideos": ("/api/v4/members/{t}/zvideos", None, "zvideo"),
+    "collections": ("/api/v4/people/{t}/collections", None, "collections"),
+    "column-contributions": ("/api/v4/members/{t}/column-contributions", None, "columns"),
+    "followees": ("/api/v4/members/{t}/followees", None, "following"),
+}
+
+#: every kind ``content`` knows how to crawl
+MEMBER_KINDS = tuple(MEMBER_LISTS)
+
 MEMBER_CONTENT_INCLUDE = (
     "data[*].created_time,updated_time,voteup_count,comment_count,excerpt,title,"
     "question,url,author"
@@ -113,6 +128,10 @@ class ZhihuClient:
         self.session_path = session_path if session_path is not None else DEFAULT_SESSION_PATH
         self.autosave = autosave
         self.polite_delay = polite_delay
+        # v4 member endpoints answer 10003 to any request that carries x-zse-93
+        # (with or without a valid x-zse-96) but accept the same URL unsigned,
+        # so remember which paths must go out bare.
+        self._unsigned_paths = set()
         self.transport = transport or default_transport()
 
         if session is None:
@@ -184,8 +203,12 @@ class ZhihuClient:
             path = f"{path}{'&' if '?' in path else '?'}{query}"
         url = path if path.startswith("http") else API_HOST + path
         signed_path = path[len(API_HOST) :] if path.startswith(API_HOST) else path
+        base_path = signed_path.split("?")[0]
+        if base_path in self._unsigned_paths:
+            signed = False
 
         attempt = 0
+        unsigned_tried = False
         while True:
             headers = self._headers(
                 signed_path, referer=referer, signed=signed, extra=extra_headers
@@ -225,6 +248,21 @@ class ZhihuClient:
                     },
                     url,
                 )
+
+            if (
+                signed
+                and resp.status in (400, 403)
+                and isinstance(payload, dict)
+                and (payload.get("error") or {}).get("code") == 10003
+                and not unsigned_tried
+            ):
+                # "请求参数异常，请升级客户端后重试" = this route rejects the x-zse-93
+                # header pair; the very same URL unsigned is served normally.
+                self._unsigned_paths.add(base_path)
+                signed = False
+                unsigned_tried = True
+                attempt += 1
+                continue
 
             login_problem = _is_login_problem(resp.status, payload)
             # a stale per-request nonce shows up as a plain 403: retry once with a new one
@@ -517,7 +555,7 @@ class ZhihuClient:
                     handled += 1
                     continue
                 seen.add(key)
-                created = item.get("created_time")
+                created = created_ts(item)
                 if boundary is not None and isinstance(created, int) and created <= boundary:
                     stop = True
                     break
@@ -571,28 +609,50 @@ class ZhihuClient:
         return (page.group(1) if page else None, off.group(1) if off else None)
 
     def iter_member_answers(self, url_token, **kwargs):
-        """A user's answers (deeper history than the activity feed usually goes)."""
-        yield from self._iter_paged(
-            f"/api/v4/members/{url_token}/answers",
-            params={"include": MEMBER_CONTENT_INCLUDE},
-            referer=f"{API_HOST}/people/{url_token}/answers",
-            **kwargs,
-        )
+        yield from self.iter_member_list("answers", url_token, **kwargs)
 
     def iter_member_articles(self, url_token, **kwargs):
-        yield from self._iter_paged(
-            f"/api/v4/members/{url_token}/articles",
-            params={"include": MEMBER_CONTENT_INCLUDE},
-            referer=f"{API_HOST}/people/{url_token}/posts",
-            **kwargs,
-        )
+        yield from self.iter_member_list("articles", url_token, **kwargs)
 
     def iter_member_pins(self, url_token, **kwargs):
-        """想法 (pins) -- short posts, only available to logged-in sessions."""
+        yield from self.iter_member_list("pins", url_token, **kwargs)
+
+    def iter_member_list(self, kind, url_token, **kwargs):
+        """A user's answers / articles / pins / questions / zvideos / collections /
+        column-contributions / followees, paginated by ``paging.next`` offset."""
+        if kind not in MEMBER_LISTS:
+            raise ValueError(f"unknown kind {kind!r}; expected one of {sorted(MEMBER_LISTS)}")
+        path_tpl, params, tab = MEMBER_LISTS[kind]
+        params = dict(params or {})
+        if params.get("include") is None and "include" in params:
+            params["include"] = MEMBER_CONTENT_INCLUDE
+        path = path_tpl.format(t=url_token)
+        unwrap = None
+        if kind == "column-contributions":
+            # each row wraps the column: {"column": {...}, "contributions_count": n}
+            def unwrap(item):
+                column = dict(item.get("column") or {})
+                column["contributions_count"] = item.get("contributions_count")
+                return column
+        if kind == "pins":
+            try:
+                yield from self._iter_paged(
+                    path, params=params, referer=f"{API_HOST}/people/{url_token}/{tab}", **kwargs
+                )
+            except ZhihuError as exc:
+                if exc.status != 404:
+                    raise
+                yield from self._iter_paged(
+                    f"/api/v4/members/{url_token}/pins",
+                    referer=f"{API_HOST}/people/{url_token}/{tab}",
+                    **kwargs,
+                )
+            return
         yield from self._iter_paged(
-            f"/api/v4/members/{url_token}/pins",
-            params={"include": MEMBER_CONTENT_INCLUDE},
-            referer=f"{API_HOST}/people/{url_token}/pins",
+            path,
+            params=params,
+            referer=f"{API_HOST}/people/{url_token}/{tab}",
+            unwrap=unwrap,
             **kwargs,
         )
 
@@ -610,8 +670,9 @@ class ZhihuClient:
         dedupe=True,
         referer=None,
         key_fn=None,
+        unwrap=None,
     ):
-        """Generic resumable paginator shared by activities / answers / articles."""
+        """Generic resumable paginator shared by every offset-paged list route."""
         delay = self.polite_delay if polite_delay is None else polite_delay
         key_fn = key_fn or (lambda item: item.get("id"))
         state = {}
@@ -639,6 +700,8 @@ class ZhihuClient:
             query.update({"limit": page_size, "offset": offset})
             page = self.get(path, params=query, referer=referer)
             items = page.get("data") or []
+            if unwrap:
+                items = [unwrap(item) for item in items]
             if not items:
                 # Zhihu answers an unauthenticated feed with 200 + {"data": []},
                 # so an empty first page is indistinguishable from "not logged in".
@@ -663,7 +726,7 @@ class ZhihuClient:
                     handled += 1
                     continue
                 seen.add(key)
-                created = item.get("created_time")
+                created = created_ts(item)
                 if boundary is not None and isinstance(created, int) and created <= boundary:
                     stop = True
                     break
@@ -706,13 +769,52 @@ class ZhihuClient:
             if delay:
                 time.sleep(delay + random.random() * 0.2)
 
-    def export_member_content(self, url_token, out_path, kinds=("answers", "articles"), **kwargs):
-        """Crawl answers/articles/pins into one JSONL file (``kind`` on each row)."""
-        crawlers = {
-            "answers": self.iter_member_answers,
-            "articles": self.iter_member_articles,
-            "pins": self.iter_member_pins,
-        }
+    def export_member_content(
+        self,
+        url_token,
+        out_path=None,
+        kinds=("answers", "articles", "pins"),
+        outdir=None,
+        **kwargs,
+    ):
+        """Crawl profile lists into JSONL.
+
+        ``outdir`` writes **one file per kind** (``<outdir>/answers.jsonl``,
+        ``<outdir>/zvideos.jsonl`` ...), which is what you usually want; passing
+        ``out_path`` instead merges everything into a single file with a ``kind``
+        column.
+        """
+        kinds = tuple(kinds)
+        unknown = [k for k in kinds if k not in MEMBER_KINDS]
+        if unknown:
+            raise ValueError(f"unknown kind(s) {unknown}; expected any of {list(MEMBER_KINDS)}")
+
+        if outdir:
+            os.makedirs(outdir, exist_ok=True)
+            files, per_kind, total = {}, {}, 0
+            for kind in kinds:
+                target = os.path.join(outdir, f"{kind}.jsonl")
+                tmp = target + ".part"
+                written = 0
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    for item in self.iter_member_list(kind, url_token, **kwargs):
+                        row = summarize_member_item(kind, item)
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        written += 1
+                os.replace(tmp, target)
+                files[kind] = os.path.abspath(target)
+                per_kind[kind] = written
+                total += written
+            return {
+                "user": url_token,
+                "outdir": os.path.abspath(outdir),
+                "items": total,
+                "per_kind": per_kind,
+                "files": files,
+            }
+
+        if not out_path:
+            raise ValueError("export_member_content() needs either outdir= or out_path=")
         directory = os.path.dirname(os.path.abspath(out_path))
         os.makedirs(directory, exist_ok=True)
         written = 0
@@ -720,31 +822,15 @@ class ZhihuClient:
         tmp = out_path + ".part"
         with open(tmp, "w", encoding="utf-8") as fh:
             for kind in kinds:
-                if kind not in crawlers:
-                    raise ValueError(f"unknown kind {kind!r}")
-                for item in crawlers[kind](url_token, **kwargs):
-                    row = {
-                        "kind": kind,
-                        "id": item.get("id"),
-                        "created_time": item.get("created_time"),
-                        "title": item.get("title")
-                        or (item.get("question") or {}).get("title")
-                        or "",
-                        "excerpt": re.sub(r"\s+", " ", item.get("excerpt") or "").strip()[:200],
-                        "url": item.get("url"),
-                        "voteup_count": item.get("voteup_count"),
-                        "comment_count": item.get("comment_count"),
-                    }
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                for item in self.iter_member_list(kind, url_token, **kwargs):
+                    fh.write(
+                        json.dumps(summarize_member_item(kind, item), ensure_ascii=False) + "\n"
+                    )
                     written += 1
                     per_kind[kind] = per_kind.get(kind, 0) + 1
         os.replace(tmp, out_path)
-        return {
-            "user": url_token,
-            "out": os.path.abspath(out_path),
-            "items": written,
-            "per_kind": per_kind,
-        }
+        return {"user": url_token, "out": os.path.abspath(out_path), "items": written,
+                "per_kind": per_kind}
 
     def export_activities(
         self,
@@ -883,6 +969,76 @@ def _write_json(path, payload):
     os.replace(tmp, path)
 
 
+def created_ts(item):
+    """``created_time`` (activities/answers) or ``created`` (articles/pins), as int."""
+    value = (
+        item.get("created_time")
+        or item.get("created")
+        or item.get("updated_time")
+        or item.get("updated")
+    )
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_text(value):
+    value = value or ""
+    value = re.sub(r"<[^>]+>\s*", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def summarize_member_item(kind, item):
+    """Uniform row for answers / articles / pins / questions / zvideos / ..."""
+    item = item or {}
+    created = created_ts(item)
+    text = ""
+    if kind == "pins":
+        blocks = item.get("content") if isinstance(item.get("content"), list) else []
+        text = " ".join(
+            b.get("content", "") for b in blocks if isinstance(b, dict) and b.get("content")
+        )
+    text = _clean_text(text or item.get("excerpt") or item.get("description") or item.get("headline"))
+    title = item.get("title") or ""
+    if kind == "answers":
+        # an answer's headline is the question it answers
+        title = (item.get("question") or {}).get("title") or title
+    if not title and kind == "followees":
+        title = item.get("name") or ""
+    if not title:
+        title = text[:60]
+    row = {
+        "kind": kind,
+        "id": item.get("id"),
+        "created_time": created,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(created))
+        if created
+        else None,
+        "title": title,
+        "excerpt": text[:200],
+        "url": canonical_url(item),
+        "author": (item.get("author") or {}).get("name"),
+    }
+    for key in (
+        "url_token",
+        "name",
+        "headline",
+        "voteup_count",
+        "comment_count",
+        "like_count",
+        "item_count",
+        "answer_count",
+        "follower_count",
+        "articles_count",
+        "play_count",
+        "contributions_count",
+    ):
+        if item.get(key) not in (None, "", []):
+            row[key] = item[key]
+    return row
+
+
 def canonical_url(target):
     """Rewrite ``api.zhihu.com/answers/1`` style urls into clickable web urls."""
     target = target or {}
@@ -896,10 +1052,24 @@ def canonical_url(target):
             "article": f"https://zhuanlan.zhihu.com/p/{ident}",
             "pin": f"https://www.zhihu.com/pin/{ident}",
             "zvideo": f"https://www.zhihu.com/zvideo/{ident}",
+            "collection": f"https://www.zhihu.com/collection/{ident}",
+            "column": f"https://www.zhihu.com/column/{ident}",
+            "people": f"https://www.zhihu.com/people/{target.get('url_token') or ident}",
         }
         if kind in mapping:
             return mapping[kind]
-    return raw.replace("https://api.zhihu.com/", "https://www.zhihu.com/")
+    raw = raw.replace("https://api.zhihu.com/", "https://www.zhihu.com/")
+    for pattern, template in (
+        ("/api/v4/answers/", "https://www.zhihu.com/answer/"),
+        ("/api/v4/questions/", "https://www.zhihu.com/question/"),
+        ("/api/v4/columns/", "https://www.zhihu.com/column/"),
+        ("/api/v4/zvideos/", "https://www.zhihu.com/zvideo/"),
+        ("/api/v4/collections/", "https://www.zhihu.com/collection/"),
+        ("/api/v4/people/", "https://www.zhihu.com/people/"),
+    ):
+        if pattern in raw:
+            return template + raw.split(pattern, 1)[1].split("?")[0].strip("/")
+    return raw
 
 
 def summarize_activity(item):

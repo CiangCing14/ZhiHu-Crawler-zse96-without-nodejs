@@ -51,6 +51,9 @@ __all__ = [
     "SessionExpired",
     "build_source",
     "canonical_url",
+    "created_ts",
+    "MEMBER_KINDS",
+    "summarize_member_item",
     "cbc_decrypt",
     "cbc_encrypt",
     "decode",
@@ -72,7 +75,16 @@ __version__ = "1.1.0"
 
 
 def __getattr__(name):  # lazy: the HTTP client is optional for pure signing
-    if name in ("ZhihuClient", "ZhihuError", "SessionExpired", "summarize_activity", "canonical_url"):
+    if name in (
+        "ZhihuClient",
+        "ZhihuError",
+        "SessionExpired",
+        "summarize_activity",
+        "summarize_member_item",
+        "canonical_url",
+        "created_ts",
+    "MEMBER_KINDS",
+    ):
         from . import client as _client
 
         return getattr(_client, name)

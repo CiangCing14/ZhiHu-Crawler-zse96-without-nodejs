@@ -282,18 +282,30 @@ def cmd_activities(args):
 
 
 def cmd_content(args):
-    from .client import SessionExpired, ZhihuError
+    from .client import MEMBER_KINDS, SessionExpired, ZhihuError
 
     client = _client(args)
     since = _parse_time(args.since)
     until = _parse_time(args.until)
-    kinds = tuple(k.strip() for k in args.kinds.split(",") if k.strip())
-    state_path = args.state or (args.out + ".state.json" if args.resume else None)
+    raw_kinds = (args.kinds or "").strip()
+    if raw_kinds in ("all", "ALL", "全部"):
+        kinds = MEMBER_KINDS
+    else:
+        kinds = tuple(k.strip() for k in raw_kinds.split(",") if k.strip())
+    if not kinds:
+        print(f"抓取失败: 未指定类型，可选 {', '.join(MEMBER_KINDS)}", file=sys.stderr)
+        return EXIT_FAIL
+    if not args.out and not args.outdir:
+        print("抓取失败: 需要 --outdir DIR（每类一个文件）或 --out FILE（合并一个文件）",
+              file=sys.stderr)
+        return EXIT_FAIL
+    state_path = args.state or (args.out + ".state.json" if (args.out and args.resume) else None)
     try:
         summary = client.export_member_content(
             args.user,
             args.out,
             kinds=kinds,
+            outdir=args.outdir,
             page_size=args.page_size,
             limit=args.limit,
             since=since,
@@ -309,7 +321,11 @@ def cmd_content(args):
         return EXIT_FAIL
     detail = " ".join(f"{k}={v}" for k, v in summary["per_kind"].items())
     print(f"共 {summary['items']} 条（{detail}）")
-    print(f"已写入 {summary['out']}")
+    if summary.get("files"):
+        for kind, path in summary["files"].items():
+            print(f"  {kind:22s} -> {path}")
+    else:
+        print(f"已写入 {summary['out']}")
     return EXIT_OK
 
 
@@ -416,10 +432,16 @@ def build_parser():
     )
     act.set_defaults(func=cmd_activities, resume=True)
 
-    q = sub.add_parser("content", parents=[common], help="抓取用户回答/文章/想法（比动态更完整的个人内容历史）")
+    q = sub.add_parser("content", parents=[common], help="抓取用户各类内容（回答/文章/想法/提问/视频/收藏夹/专栏/关注）")
     q.add_argument("user", help="用户 url_token")
-    q.add_argument("--out", required=True, help="导出 JSONL 路径")
-    q.add_argument("--kinds", default="answers,articles", help="answers,articles,pins 逗号分隔")
+    q.add_argument("--outdir", help="输出目录：每个类型一个文件，如 result/zvideos.jsonl")
+    q.add_argument("--out", help="合并到单个 JSONL（带 kind 列）")
+    q.add_argument(
+        "--kinds",
+        default="answers,articles,pins",
+        help="逗号分隔，或 all。可选：answers,articles,pins,questions,zvideos,"
+             "collections,column-contributions,followees",
+    )
     q.add_argument("--limit", type=int, default=None, help="每个类型最多多少条")
     q.add_argument("--page-size", type=int, default=20)
     q.add_argument("--since", help="起始时间，如 2023-01-01")

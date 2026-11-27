@@ -70,6 +70,105 @@ ANSWERS = [
 ]
 
 
+ARTICLES = [
+    {
+        "id": str(685050998 + i),
+        "type": "article",
+        "title": f"文章 {i}",
+        "excerpt": f"  文章摘要 {i} ",
+        "created": str(1709467241 - i * 1000),
+        "updated": str(1709467241 - i * 1000),
+        "voteup_count": 10 + i,
+        "comment_count": i,
+        "url": f"http://zhuanlan.zhihu.com/p/{685050998 + i}",
+        "author": {"name": "张三"},
+    }
+    for i in range(3)
+]
+
+PINS = [
+    {
+        "id": str(2109669075743987553 + i),
+        "type": "pin",
+        "created": str(1795764303 - i * 1000),
+        "updated": str(1795764303 - i * 1000),
+        "like_count": 2 + i,
+        "comment_count": i,
+        "content": [{"title": "", "content": f"想法正文 {i} <b>加粗</b>"}],
+        "url": f"https://www.zhihu.com/pin/{2109669075743987553 + i}?native=0",
+        "author": {"name": "张三"},
+    }
+    for i in range(3)
+]
+
+
+QUESTIONS = [
+    {
+        "id": str(647441640 + i),
+        "type": "question",
+        "question_type": "normal",
+        "title": f"问题 {i}",
+        "url": f"http://www.zhihu.com/api/v4/questions/{647441640 + i}",
+        "created": 1709790260 - i * 1000,
+        "updated_time": 1709790391 - i * 1000,
+    }
+    for i in range(2)
+]
+
+ZVIDEOS = [
+    {
+        "id": str(1430161932943331328 + i),
+        "title": f"视频 {i}",
+        "url": f"https://www.zhihu.com/api/v4/zvideos/{1430161932943331328 + i}",
+        "published_at": 1633757628 - i * 1000,
+        "voteup_count": 41 + i,
+        "comment_count": i,
+        "play_count": 5714 + i,
+        "excerpt": f"视频简介 {i}",
+    }
+    for i in range(2)
+]
+
+COLLECTIONS = [
+    {
+        "id": 186736956 + i,
+        "type": "collection",
+        "title": f"收藏夹 {i}",
+        "url": f"https://api.zhihu.com/collections/{186736956 + i}",
+        "description": f"说明 {i}",
+        "item_count": 447 + i,
+        "follower_count": 3 + i,
+        "created_time": 1505650569 - i * 1000,
+    }
+    for i in range(2)
+]
+
+FOLLOWEES = [
+    {
+        "id": f"u{i}",
+        "url_token": f"user-{i}",
+        "name": f"关注的人 {i}",
+        "headline": f"签名 {i}",
+        "url": f"https://www.zhihu.com/api/v4/people/user-{i}",
+    }
+    for i in range(2)
+]
+
+CONTRIBUTIONS = [
+    {
+        "column": {
+            "id": f"c_{1571548056784351232 + i}",
+            "type": "column",
+            "title": f"专栏 {i}",
+            "url": f"http://www.zhihu.com/api/v4/columns/c_{1571548056784351232 + i}",
+            "updated": 1667466254 - i * 1000,
+        },
+        "contributions_count": 3 + i,
+    }
+    for i in range(2)
+]
+
+
 MOMENTS = [
     {
         "id": str(1795776362453 - i * 100000),
@@ -98,10 +197,19 @@ class FakeTransport:
     name = "fake"
 
     def __init__(self, items=None, me=None, login_error=False, answers=None,
-                 moments=None, challenge_once=False, force_login=False):
+                 moments=None, articles=None, pins=None, questions=None,
+                 zvideos=None, collections=None, followees=None, contributions=None,
+                 challenge_once=False, force_login=False):
         self.items = list(ITEMS if items is None else items)
         self.answers = list(ANSWERS if answers is None else answers)
         self.moments_items = list(MOMENTS if moments is None else moments)
+        self.articles = list(ARTICLES if articles is None else articles)
+        self.pins = list(PINS if pins is None else pins)
+        self.questions = list(QUESTIONS if questions is None else questions)
+        self.zvideos = list(ZVIDEOS if zvideos is None else zvideos)
+        self.collections = list(COLLECTIONS if collections is None else collections)
+        self.followees = list(FOLLOWEES if followees is None else followees)
+        self.contributions = list(CONTRIBUTIONS if contributions is None else contributions)
         self.challenge_once = challenge_once
         self.force_login = force_login
         self.me = me or {"name": "张三", "url_token": USER, "id": "u1"}
@@ -135,6 +243,19 @@ class FakeTransport:
                 url,
             )
         path = urllib.parse.urlparse(url)
+        # real server: any x-zse-93 on a v4 member route -> 10003; unsigned works
+        if "x-zse-93" in headers and (
+            path.path.endswith("/answers")
+            or path.path.endswith("/articles")
+            or path.path.endswith("/questions")
+            or path.path.endswith("/zvideos")
+            or path.path.startswith("/api/v4/v2/pins/")
+        ):
+            return Response(
+                403, {},
+                json.dumps({"error": {"code": 10003, "message": "请求参数异常，请升级客户端后重试。"}}),
+                url,
+            )
         if path.path == "/api/v4/me":
             return Response(200, {}, json.dumps(self.me), url)
         base = f"https://www.zhihu.com{path.path}"
@@ -158,6 +279,30 @@ class FakeTransport:
             return Response(200, {}, json.dumps({"data": chunk, "paging": {"is_end": end, "next": nxt}}), url)
         if path.path == f"/api/v4/members/{USER}/answers":
             payload = self._page(self.answers, offset, limit, base)
+            payload["paging"]["totals"] = len(self.answers)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/members/{USER}/articles":
+            payload = self._page(self.articles, offset, limit, base)
+            payload["paging"]["totals"] = len(self.articles)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/members/{USER}/questions":
+            payload = self._page(self.questions, offset, limit, base)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/members/{USER}/zvideos":
+            payload = self._page(self.zvideos, offset, limit, base)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/people/{USER}/collections":
+            payload = self._page(self.collections, offset, limit, base)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/members/{USER}/followees":
+            payload = self._page(self.followees, offset, limit, base)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/members/{USER}/column-contributions":
+            payload = self._page(self.contributions, offset, limit, base)
+            return Response(200, {}, json.dumps(payload), url)
+        if path.path == f"/api/v4/v2/pins/{USER}/moments":
+            payload = self._page(self.pins, offset, limit, base)
+            payload["paging"]["totals"] = len(self.pins)
             return Response(200, {}, json.dumps(payload), url)
         return Response(404, {}, json.dumps({"error": {"code": 404, "message": "nope"}}), url)
 
@@ -537,6 +682,135 @@ class SessionDefaultsTests(unittest.TestCase):
             self.assertEqual(me["url_token"], USER)
             self.assertNotIn("__zse_ck", client.session.cookies)
             self.assertEqual(len(transport.calls), 2)
+
+
+class MemberEndpointsTests(unittest.TestCase):
+    """The v4 member routes reject x-zse-93 outright; the client must drop it and retry."""
+
+    def _client(self, tmp):
+        return ZhihuClient(
+            session_path=os.path.join(tmp, "s.json"),
+            transport=FakeTransport(),
+            session=ZhihuSession.from_cookie_input(COOKIE),
+            polite_delay=0,
+            autosave=False,
+        )
+
+    def test_answers_falls_back_to_unsigned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            rows = list(client.iter_member_answers(USER))
+            self.assertEqual(len(rows), len(ANSWERS))
+            signed = [c for c in client.transport.calls if "x-zse-93" in c["headers"]]
+            self.assertEqual(len(signed), 1, "only the first probe should carry the signature")
+            self.assertTrue(all("x-zse-93" not in c["headers"] for c in client.transport.calls[1:]))
+            self.assertIn(f"/api/v4/members/{USER}/answers", client._unsigned_paths)
+
+    def test_articles_and_pins_paginate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            arts = list(client.iter_member_articles(USER))
+            pins = list(client.iter_member_pins(USER))
+            self.assertEqual(len(arts), len(ARTICLES))
+            self.assertEqual(len(pins), len(PINS))
+            urls = " ".join(c["url"] for c in client.transport.calls)
+            self.assertIn(f"/api/v4/members/{USER}/articles", urls)
+            self.assertIn(f"/api/v4/v2/pins/{USER}/moments", urls)
+
+    def test_member_content_export_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            out = os.path.join(tmp, "content.jsonl")
+            summary = client.export_member_content(
+                USER, out, kinds=("answers", "articles", "pins")
+            )
+            self.assertEqual(summary["items"], len(ANSWERS) + len(ARTICLES) + len(PINS))
+            self.assertEqual(
+                summary["per_kind"],
+                {"answers": len(ANSWERS), "articles": len(ARTICLES), "pins": len(PINS)},
+            )
+            with open(out, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            by_kind = {}
+            for row in rows:
+                by_kind.setdefault(row["kind"], row)
+            self.assertTrue(by_kind["articles"]["url"].startswith("https://zhuanlan.zhihu.com/p/"))
+            self.assertTrue(by_kind["pins"]["url"].startswith("https://www.zhihu.com/pin/"))
+            self.assertEqual(by_kind["pins"]["excerpt"], "想法正文 0 加粗")
+            self.assertIsInstance(by_kind["articles"]["created_time"], int)
+            self.assertTrue(by_kind["articles"]["created_at"].startswith("2024"))
+
+
+class MemberListsTests(unittest.TestCase):
+    """Every profile list kind lands in its own ``<kind>.jsonl``."""
+
+    KINDS = (
+        "answers",
+        "articles",
+        "pins",
+        "questions",
+        "zvideos",
+        "collections",
+        "column-contributions",
+        "followees",
+    )
+
+    def _client(self, tmp):
+        return ZhihuClient(
+            session_path=os.path.join(tmp, "s.json"),
+            transport=FakeTransport(),
+            session=ZhihuSession.from_cookie_input(COOKIE),
+            polite_delay=0,
+            autosave=False,
+        )
+
+    def test_each_kind_writes_its_own_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            outdir = os.path.join(tmp, "result")
+            summary = client.export_member_content(USER, kinds=self.KINDS, outdir=outdir)
+            self.assertEqual(set(summary["per_kind"]), set(self.KINDS))
+            self.assertEqual(summary["files"], {k: os.path.abspath(os.path.join(outdir, f"{k}.jsonl")) for k in self.KINDS})
+            for kind in self.KINDS:
+                path = summary["files"][kind]
+                self.assertTrue(os.path.exists(path), kind)
+                with open(path, encoding="utf-8") as fh:
+                    rows = [json.loads(line) for line in fh]
+                self.assertTrue(rows, kind)
+                self.assertTrue(all(row["kind"] == kind for row in rows), kind)
+            self.assertEqual(summary["per_kind"]["pins"], len(PINS))
+            self.assertEqual(summary["per_kind"]["questions"], len(QUESTIONS))
+            self.assertEqual(summary["per_kind"]["zvideos"], len(ZVIDEOS))
+            self.assertEqual(summary["per_kind"]["collections"], len(COLLECTIONS))
+            self.assertEqual(summary["per_kind"]["followees"], len(FOLLOWEES))
+            self.assertEqual(summary["per_kind"]["column-contributions"], len(CONTRIBUTIONS))
+
+    def test_urls_and_fields_per_kind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            outdir = os.path.join(tmp, "result")
+            client.export_member_content(USER, kinds=self.KINDS, outdir=outdir)
+            def first(kind):
+                with open(os.path.join(outdir, f"{kind}.jsonl"), encoding="utf-8") as fh:
+                    return json.loads(fh.readline())
+
+            self.assertEqual(first("questions")["url"], "https://www.zhihu.com/question/647441640")
+            self.assertEqual(first("zvideos")["url"], f"https://www.zhihu.com/zvideo/{ZVIDEOS[0]['id']}")
+            self.assertEqual(first("collections")["url"], "https://www.zhihu.com/collection/186736956")
+            self.assertEqual(first("followees")["url"], "https://www.zhihu.com/people/user-0")
+            self.assertEqual(first("followees")["title"], "关注的人 0")
+            self.assertTrue(first("zvideos")["url"].startswith("https://www.zhihu.com/zvideo/"))
+            contrib = first("column-contributions")
+            self.assertEqual(contrib["title"], "专栏 0")
+            self.assertTrue(contrib["url"].startswith("https://www.zhihu.com/column/c_"))
+            self.assertEqual(contrib["contributions_count"], 3)
+            self.assertIsInstance(first("questions")["created_time"], int)
+
+    def test_unknown_kind_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self._client(tmp)
+            with self.assertRaises(ValueError):
+                client.export_member_content(USER, kinds=("nope",), outdir=os.path.join(tmp, "r"))
 
 
 if __name__ == "__main__":
