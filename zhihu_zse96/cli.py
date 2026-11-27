@@ -98,6 +98,55 @@ def cmd_verify(args):
     return EXIT_OK if ok else EXIT_FAIL
 
 
+def _install_stop_handlers(client):
+    """Make a running crawl stoppable *safely*: finish the current page, keep the
+    resume state, leave a complete JSONL behind.
+
+    Triggers: ``q`` + Enter on the terminal, Ctrl+C (SIGINT), Ctrl+\\ (SIGQUIT),
+    SIGTERM, SIGHUP.  The first signal only sets :class:`StopRequest`; a second
+    Ctrl+C aborts immediately (already-written rows stay in the file).
+    """
+    import signal
+    import threading
+
+    stop = client.stop
+
+    def handler(signum, frame):
+        name = signal.Signals(signum).name
+        if stop.is_set():
+            print(f"\n{name}: 已请求退出，再次强制中断", file=sys.stderr)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            raise KeyboardInterrupt
+        stop.request(name)
+        print(
+            f"\n{name}: 正在安全退出——本页写完后停止，进度已保存"
+            "（再按一次 Ctrl+C 可强制中断）",
+            file=sys.stderr,
+        )
+
+    for attr in ("SIGINT", "SIGTERM", "SIGQUIT", "SIGHUP"):
+        sig = getattr(signal, attr, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):  # non-main thread / unsupported platform
+            pass
+
+    if sys.stdin and sys.stdin.isatty():
+        def watch():
+            for line in sys.stdin:
+                if line.strip().lower() in ("q", "quit", "exit", "退出"):
+                    stop.request("q")
+                    print("\n收到 q：正在安全退出，本页写完后停止", file=sys.stderr)
+                    return
+
+        threading.Thread(target=watch, name="zhihu-stop-watch", daemon=True).start()
+        print("提示: 运行中按 q 回车（或 Ctrl+C）可安全退出，进度会保留", file=sys.stderr)
+
+    return stop
+
+
 def _parse_limit(value):
     """``--limit 50`` or ``--limit infinite`` (unbounded)."""
     text = str(value).strip().lower()
@@ -220,6 +269,7 @@ def cmd_activities(args):
     from .client import SessionExpired, ZhihuError
 
     client = _client(args)
+    _install_stop_handlers(client)
     since = _parse_time(args.since)
     until = _parse_time(args.until)
     state_path = args.state
@@ -247,11 +297,20 @@ def cmd_activities(args):
             return EXIT_FAIL
         news = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary["newest"])) if summary["newest"] else "-"
         olds = time.strftime("%Y-%m-%d %H:%M", time.localtime(summary["oldest"])) if summary["oldest"] else "-"
+        if summary.get("restarted"):
+            print("输出文件缺失或与状态不一致，已从头重爬", file=sys.stderr)
+        if summary.get("stopped"):
+            print(
+                f"已安全退出（{client.stop.reason}）：本次写入 {summary['items']} 条，"
+                f"文件累计 {summary.get('rows', summary['items'])} 行；"
+                "重跑同一条命令即可接着爬",
+                file=sys.stderr,
+            )
         print(f"共 {summary['items']} 条动态，时间范围 {olds} ~ {news}")
         mode = "追加" if summary.get("appended") else "写入"
         print(f"已{mode} {summary['out']}")
         if state_path:
-            print(f"续爬状态 {state_path}（下次自动接续）")
+            print(f"续爬状态 {state_path}（文件累计 {summary.get('rows', summary['items'])} 行，下次自动接续）")
         return EXIT_OK
 
     produced = 0
@@ -296,6 +355,7 @@ def cmd_content(args):
     from .client import MEMBER_KINDS, SessionExpired, ZhihuError
 
     client = _client(args)
+    _install_stop_handlers(client)
     since = _parse_time(args.since)
     until = _parse_time(args.until)
     raw_kinds = (args.kinds or "").strip()
@@ -323,6 +383,7 @@ def cmd_content(args):
             until=until,
             state_path=state_path,
             resume=args.resume,
+            full=args.full,
         )
     except SessionExpired as exc:
         print(_session_hint(exc), file=sys.stderr)
@@ -330,6 +391,10 @@ def cmd_content(args):
     except (ZhihuError, OSError, ValueError) as exc:
         print(f"抓取失败: {exc}", file=sys.stderr)
         return EXIT_FAIL
+    if summary.get("restarted"):
+        print("输出文件缺失或与状态不一致，已从头重爬", file=sys.stderr)
+    if summary.get("stopped"):
+        print(f"已安全退出（{client.stop.reason}）：已写出的文件保持完整", file=sys.stderr)
     detail = " ".join(f"{k}={v}" for k, v in summary["per_kind"].items())
     print(f"共 {summary['items']} 条（{detail}）")
     for kind, cap in (summary.get("capped") or {}).items():
@@ -450,6 +515,11 @@ def build_parser():
     q.add_argument("user", help="用户 url_token")
     q.add_argument("--outdir", help="输出目录：每个类型一个文件，如 result/zvideos.jsonl")
     q.add_argument("--out", help="合并到单个 JSONL（带 kind 列）")
+    q.add_argument(
+        "--full",
+        action="store_true",
+        help="逐条再取一次详情，让 content 是全文（列表接口只给开头约 200 字）",
+    )
     q.add_argument(
         "--kinds",
         default="answers,articles,pins",

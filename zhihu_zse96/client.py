@@ -14,8 +14,10 @@ cookie string copied from a logged-in browser -- see
 :meth:`ZhihuClient.login_with_cookie`.
 """
 
+import html as html_module
 import json
 import os
+import threading
 import random
 import re
 import time
@@ -48,6 +50,12 @@ MEMBER_LISTS = {
     "followees": ("/api/v4/members/{t}/followees", None, "following"),
 }
 
+#: list routes return a *preview* of long answers; these detail routes return the body
+DETAIL_PATHS = {
+    "answers": "/api/v4/answers/{id}",
+    "articles": "/api/v4/articles/{id}",
+}
+
 #: every kind ``content`` knows how to crawl
 MEMBER_KINDS = tuple(MEMBER_LISTS)
 
@@ -72,7 +80,7 @@ NO_TIME_LIMIT = 10
 
 MEMBER_CONTENT_INCLUDE = (
     "data[*].created_time,updated_time,voteup_count,comment_count,excerpt,title,"
-    "question,url,author"
+    "content,question,url,author"
 )
 
 #: Error codes that mean "the cookie is dead", not "the signature is wrong".
@@ -93,6 +101,27 @@ class ZhihuError(RuntimeError):
         self.code = code
         self.message = message or ""
         super().__init__(f"HTTP {status} code={code}: {self.message}")
+
+
+class StopRequest:
+    """Cross-thread "stop after this page" flag used for graceful shutdown.
+
+    Nothing raises: the paginators poll :meth:`is_set` between items and simply
+    stop yielding, so the caller still finishes its file and resume state.
+    """
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    def request(self, reason=""):
+        self.reason = reason or "user request"
+        self._event.set()
+
+    def is_set(self):
+        return self._event.is_set()
+
+    def clear(self):
+        self._event.clear()
 
 
 class SessionExpired(ZhihuError):
@@ -137,6 +166,7 @@ class ZhihuClient:
         autosave=True,
         polite_delay=0.35,
         bootstrap=False,
+        stop=None,
     ):
         self.zse93 = zse93
         self.x_zst_81 = x_zst_81
@@ -147,6 +177,8 @@ class ZhihuClient:
         self.session_path = session_path if session_path is not None else DEFAULT_SESSION_PATH
         self.autosave = autosave
         self.polite_delay = polite_delay
+        self.stop = stop if stop is not None else StopRequest()
+        self.stop_requested = False
         # v4 member endpoints answer 10003 to any request that carries x-zse-93
         # (with or without a valid x-zse-96) but accept the same URL unsigned,
         # so remember which paths must go out bare.
@@ -540,7 +572,11 @@ class ZhihuClient:
 
         seen = set()
         produced = 0
+        base_count = int(state.get("count") or 0)  # rows produced by earlier runs
         while True:
+            if self.stop.is_set():
+                self.stop_requested = True
+                break
             page = self.moments(url_token, page_num=page_num, offset=offset)
             paging = page.get("paging") or {}
             if paging.get("need_force_login"):
@@ -569,6 +605,10 @@ class ZhihuClient:
             stop = False
             handled = 0
             for item in items:
+                if self.stop.is_set():
+                    stop = True
+                    self.stop_requested = True
+                    break
                 key = item.get("id") or self._activity_key(item)
                 if dedupe and key in seen:
                     handled += 1
@@ -610,7 +650,7 @@ class ZhihuClient:
                         "page_num": page_num,
                         "offset": offset,
                         "newest_seen": newest_seen,
-                        "count": int(state.get("count") or 0) + len(items),
+                        "count": base_count + produced,
                         "updated_at": int(time.time()),
                     }
                 )
@@ -636,11 +676,34 @@ class ZhihuClient:
     def iter_member_pins(self, url_token, **kwargs):
         yield from self.iter_member_list("pins", url_token, **kwargs)
 
+    def fetch_full_item(self, kind, item):
+        """Re-read one row from its detail route so ``content`` is the whole body.
+
+        The list routes ship only the opening ~200 characters of a long answer;
+        ``/api/v4/answers/<id>?include=content`` returns all of it.
+        """
+        tpl = DETAIL_PATHS.get(kind)
+        ident = (item or {}).get("id")
+        if not tpl or not ident:
+            return item
+        try:
+            detail = self.get(tpl.format(id=ident), params={"include": "content,excerpt"})
+        except ZhihuError:
+            return item
+        if not isinstance(detail, dict) or not detail.get("content"):
+            return item
+        merged = dict(item)
+        for key in ("content", "excerpt", "content_need_truncated"):
+            if detail.get(key) is not None:
+                merged[key] = detail[key]
+        return merged
+
     def iter_member_list(self, kind, url_token, **kwargs):
         """A user's answers / articles / pins / questions / zvideos / collections /
         column-contributions / followees, paginated by ``paging.next`` offset."""
         if kind not in MEMBER_LISTS:
             raise ValueError(f"unknown kind {kind!r}; expected one of {sorted(MEMBER_LISTS)}")
+        full = kwargs.pop("full", False)
         path_tpl, params, tab = MEMBER_LISTS[kind]
         if kwargs.get("limit") is None and kind in NO_TIME_KINDS:
             kwargs["limit"] = NO_TIME_LIMIT
@@ -674,7 +737,7 @@ class ZhihuClient:
                     **kwargs,
                 )
             return
-        yield from self._iter_paged(
+        stream = self._iter_paged(
             path,
             params=params,
             referer=f"{API_HOST}/people/{url_token}/{tab}",
@@ -682,6 +745,8 @@ class ZhihuClient:
             unwrap=unwrap,
             **kwargs,
         )
+        for item in stream:
+            yield self.fetch_full_item(kind, item) if full else item
 
     def _iter_paged(
         self,
@@ -721,9 +786,13 @@ class ZhihuClient:
 
         seen = set()
         produced = 0
+        base_count = int(state.get("count") or 0)  # rows produced by earlier runs
         stop = False
 
         while not stop:
+            if self.stop.is_set():
+                self.stop_requested = True
+                break
             query = dict(params or {})
             query.update({"limit": page_size, "offset": offset})
             page = self.get(path, params=query, referer=referer)
@@ -749,6 +818,10 @@ class ZhihuClient:
                 break
             handled = 0
             for item in items:
+                if self.stop.is_set():
+                    stop = True
+                    self.stop_requested = True
+                    break
                 key = key_fn(item)
                 if dedupe and key in seen:
                     handled += 1
@@ -787,7 +860,7 @@ class ZhihuClient:
                         "mode": mode,
                         "offset": offset,
                         "newest_seen": newest_seen,
-                        "count": int(state.get("count") or 0) + len(items),
+                        "count": base_count + produced,
                         "updated_at": int(time.time()),
                     }
                 )
@@ -803,6 +876,7 @@ class ZhihuClient:
         out_path=None,
         kinds=("answers", "articles", "pins"),
         outdir=None,
+        full=False,
         **kwargs,
     ):
         """Crawl profile lists into JSONL.
@@ -821,11 +895,14 @@ class ZhihuClient:
             os.makedirs(outdir, exist_ok=True)
             files, per_kind, total = {}, {}, 0
             for kind in kinds:
+                if self.stop.is_set():
+                    self.stop_requested = True
+                    break
                 target = os.path.join(outdir, f"{kind}.jsonl")
                 tmp = target + ".part"
                 written = 0
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    for item in self.iter_member_list(kind, url_token, **kwargs):
+                    for item in self.iter_member_list(kind, url_token, full=full, **kwargs):
                         row = summarize_member_item(kind, item)
                         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                         written += 1
@@ -839,6 +916,7 @@ class ZhihuClient:
                 "items": total,
                 "per_kind": per_kind,
                 "files": files,
+                "stopped": self.stop_requested,
                 "capped": {
                     kind: NO_TIME_LIMIT
                     for kind in kinds
@@ -855,7 +933,7 @@ class ZhihuClient:
         tmp = out_path + ".part"
         with open(tmp, "w", encoding="utf-8") as fh:
             for kind in kinds:
-                for item in self.iter_member_list(kind, url_token, **kwargs):
+                for item in self.iter_member_list(kind, url_token, full=full, **kwargs):
                     fh.write(
                         json.dumps(summarize_member_item(kind, item), ensure_ascii=False) + "\n"
                     )
@@ -894,6 +972,36 @@ class ZhihuClient:
             )
         directory = os.path.dirname(os.path.abspath(out_path))
         os.makedirs(directory, exist_ok=True)
+        # The state file describes the output file, so it is only usable when that
+        # file still exists and is at least as long as the state claims.  A deleted
+        # output would otherwise resume mid-history: missing newest rows, and a
+        # ``count`` that counts rows which are no longer on disk.
+        rows_on_disk = 0
+        if os.path.exists(out_path):
+            try:
+                with open(out_path, "r", encoding="utf-8") as fh:
+                    rows_on_disk = sum(1 for line in fh if line.strip())
+            except OSError:
+                rows_on_disk = 0
+        restarted = False
+        if resume and state_path and os.path.exists(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    claimed = int((json.load(fh) or {}).get("count") or 0)
+            except (OSError, ValueError):
+                claimed = 0
+            if rows_on_disk < claimed:
+                resume = False
+                restarted = True
+                try:
+                    os.remove(state_path)
+                except OSError:
+                    pass
+                try:
+                    os.remove(out_path + ".part")
+                except OSError:
+                    pass
+
         # when appending, skip rows already present (a resumed page overlaps)
         known = set()
         if append:
@@ -906,6 +1014,13 @@ class ZhihuClient:
                             continue
             except OSError:
                 known = set()
+        existing_rows = 0
+        if append:
+            try:
+                with open(out_path, "r", encoding="utf-8") as fh:
+                    existing_rows = sum(1 for line in fh if line.strip())
+            except OSError:
+                existing_rows = 0
         written = 0
         newest = oldest = None
         tmp = out_path + ".part"
@@ -950,10 +1065,38 @@ class ZhihuClient:
             os.remove(tmp)
         else:
             os.replace(tmp, out_path)
+        total_rows = existing_rows + written
+        if state_path and not os.path.exists(state_path):
+            # stopped before the first page: still leave a usable resume point
+            _write_json(
+                state_path,
+                {
+                    "user": url_token,
+                    "mode": "full",
+                    "page_num": 1,
+                    "offset": 0,
+                    "newest_seen": None,
+                    "count": total_rows,
+                    "updated_at": int(time.time()),
+                },
+            )
+        if state_path and os.path.exists(state_path):
+            # the paginator counts rows it yielded; a resumed page yields duplicates
+            # that we skip here, so the authoritative total is the file itself.
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError):
+                state = {}
+            state["count"] = total_rows
+            _write_json(state_path, state)
         return {
             "user": url_token,
             "out": os.path.abspath(out_path),
             "items": written,
+            "rows": total_rows,
+            "restarted": restarted,
+            "stopped": self.stop_requested,
             "newest": newest,
             "oldest": oldest,
             "appended": bool(append),
@@ -1027,6 +1170,49 @@ def created_ts(item, kind=None):
     return None
 
 
+def _html_to_text(html):
+    """HTML -> readable plain text (paragraphs become newlines)."""
+    if not isinstance(html, str):
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", html, flags=re.I)
+    text = re.sub(r"</p\s*>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html_module.unescape(text)
+    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
+def _images_in(html):
+    """Image URLs referenced by a body (Zhihu wraps them in <figure>/<noscript>)."""
+    if not isinstance(html, str):
+        return []
+    urls = []
+    for match in re.findall(r'<img[^>]+src="([^"]+)"', html):
+        if match not in urls:
+            urls.append(match)
+    return urls
+
+
+def _extract_content(item):
+    """Pull the full body out of an answer/article (HTML string) or a pin (blocks).
+
+    Returns ``(plain_text, html_or_None)``.  Zhihu hands out the whole body for
+    answers/articles and ``[{"content": ...}]`` blocks for pins; some routes only
+    ship ``excerpt``, in which case the text is empty and the caller falls back.
+    """
+    raw = (item or {}).get("content")
+    if isinstance(raw, list):  # pin rich text
+        joined = "\n".join(
+            (b.get("content") or b.get("title") or "")
+            for b in raw
+            if isinstance(b, dict)
+        )
+        return _html_to_text(joined), None
+    if isinstance(raw, str):
+        return _html_to_text(raw), raw
+    return "", None
+
+
 def _clean_text(value):
     value = value or ""
     value = re.sub(r"<[^>]+>\s*", " ", value)
@@ -1043,7 +1229,10 @@ def summarize_member_item(kind, item):
         text = " ".join(
             b.get("content", "") for b in blocks if isinstance(b, dict) and b.get("content")
         )
-    text = _clean_text(text or item.get("excerpt") or item.get("description") or item.get("headline"))
+    full_text, full_html = _extract_content(item)
+    text = _clean_text(
+        text or full_text or item.get("excerpt") or item.get("description") or item.get("headline")
+    )
     title = item.get("title") or ""
     if kind == "answers":
         # an answer's headline is the question it answers
@@ -1052,6 +1241,13 @@ def summarize_member_item(kind, item):
         title = item.get("name") or ""
     if not title:
         title = text[:60]
+    content, content_source = full_text, "body"
+    if not content:
+        content, content_source = text, "excerpt"
+    if not content:
+        content, content_source = title, "title"
+    if not content:
+        content_source = "none"
     row = {
         "kind": kind,
         "id": item.get("id"),
@@ -1061,9 +1257,22 @@ def summarize_member_item(kind, item):
         else None,
         "title": title,
         "excerpt": text[:200],
+        "content": content,
+        "content_source": content_source,
         "url": canonical_url(item),
         "author": (item.get("author") or {}).get("name"),
     }
+    if full_html:
+        row["content_html"] = full_html
+        images = _images_in(full_html)
+        if images:
+            row["images"] = images
+            if row["content_source"] in ("title", "none"):
+                # image-only body: the title alone is not the content
+                row["content"] = f"（图片内容，共 {len(images)} 张）"
+                row["content_source"] = "image"
+    if item.get("content_need_truncated"):
+        row["content_truncated"] = True
     for key in (
         "url_token",
         "name",
@@ -1140,9 +1349,17 @@ def summarize_activity(item):
         body = str(body)
     text = re.sub(r"<[^>]+>\s*", " ", body or "")
     text = re.sub(r"\s+", " ", text).strip()
+    full_text, full_html = _extract_content(target)
     if not title:
-        title = text[:60]  # pins/articles without a title: show the opening words
-    return {
+        title = (full_text or text)[:60]  # pins/articles: show the opening words
+    content, content_source = full_text, "body"
+    if not content:
+        content, content_source = text, "excerpt"
+    if not content:
+        content, content_source = title, "title"
+    if not content:
+        content_source = "none"
+    row = {
         "id": item.get("id"),
         "verb": item.get("verb") or item.get("type"),
         "action_text": item.get("action_text"),
@@ -1155,7 +1372,21 @@ def summarize_activity(item):
         "author": actor.get("name"),
         "title": title,
         "excerpt": text[:200],
+        "content": content,
+        "content_source": content_source,
         "url": canonical_url(target),
         "voteup_count": target.get("voteup_count"),
         "comment_count": target.get("comment_count"),
     }
+    if full_html:
+        row["content_html"] = full_html
+        images = _images_in(full_html)
+        if images:
+            row["images"] = images
+            if row["content_source"] in ("title", "none"):
+                # image-only body: the title alone is not the content
+                row["content"] = f"（图片内容，共 {len(images)} 张）"
+                row["content_source"] = "image"
+    if target.get("content_need_truncated"):
+        row["content_truncated"] = True
+    return row

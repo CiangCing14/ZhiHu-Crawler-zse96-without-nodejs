@@ -43,6 +43,27 @@ class Response:
         return f"<Response {self.status} {self.url[:60]} {len(self.text)}B>"
 
 
+#: Brotli decoding blows up on some large responses (urllib3/brotli
+#: "can_accept_more_data() is False"), and we never need it -- so never ask for it.
+ACCEPT_ENCODING = "gzip, deflate"
+
+
+def _has_header(headers, name):
+    return any(key.lower() == name for key in (headers or {}))
+
+
+def _is_decode_error(exc):
+    """True for "server sent brotli/zstd and the decoder choked" style failures."""
+    if requests is not None:
+        errors = requests.exceptions
+        if isinstance(exc, errors.ContentDecodingError):
+            return True
+        if isinstance(exc, errors.RequestException) and "decod" in str(exc).lower():
+            return True
+    text = str(exc).lower()
+    return "content-encoding" in text or "brotli" in text or "decod" in text
+
+
 class Transport:
     name = "base"
 
@@ -57,13 +78,24 @@ class RequestsTransport(Transport):
         if requests is None:  # pragma: no cover - guarded by factory
             raise RuntimeError("requests is not installed")
         self.session = requests.Session()
+        self.session.headers["Accept-Encoding"] = ACCEPT_ENCODING
 
     def request(self, method, url, headers=None, timeout=15):
-        resp = self.session.request(method, url, headers=headers or {}, timeout=timeout)
+        headers = dict(headers or {})
+        if not _has_header(headers, "accept-encoding"):
+            headers["Accept-Encoding"] = ACCEPT_ENCODING
+        try:
+            resp = self.session.request(method, url, headers=headers, timeout=timeout)
+            text = resp.text
+        except Exception as exc:  # decoding happens lazily, at ``.text``
+            if not _is_decode_error(exc):
+                raise
+            # ask for an uncompressed body and try once more
+            headers["Accept-Encoding"] = "identity"
+            resp = self.session.request(method, url, headers=headers, timeout=timeout)
+            text = resp.text
         set_cookies = [f"{c.name}={c.value}" for c in resp.cookies]
-        return Response(
-            resp.status_code, dict(resp.headers), resp.text, resp.url, set_cookies
-        )
+        return Response(resp.status_code, dict(resp.headers), text, resp.url, set_cookies)
 
 
 class UrllibTransport(Transport):
@@ -85,6 +117,17 @@ class UrllibTransport(Transport):
             raise OSError(f"request failed: {exc.reason}") from exc
 
         encoding = (msg.get("Content-Encoding") or "").lower()
+        if encoding in ("br", "zstd"):  # not decodable here -> ask for identity
+            req = urllib.request.Request(url, method=method.upper())
+            for key, value in (headers or {}).items():
+                req.add_header(key, value)
+            req.add_header("Accept-Encoding", "identity")
+            try:
+                raw = urllib.request.urlopen(req, timeout=timeout)
+                status, msg, body, final = raw.status, raw.headers, raw.read(), raw.geturl()
+            except urllib.error.HTTPError as exc:
+                status, msg, body, final = exc.code, exc.headers, exc.read(), url
+            encoding = (msg.get("Content-Encoding") or "").lower()
         if encoding == "gzip":
             body = gzip.decompress(body)
         elif encoding == "deflate":

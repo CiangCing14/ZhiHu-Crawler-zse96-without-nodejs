@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from zhihu_zse96 import signature  # noqa: E402
 from zhihu_zse96.client import (  # noqa: E402
+    StopRequest,
     SessionExpired,
     ZhihuClient,
     summarize_activity,
@@ -184,6 +185,7 @@ MOMENTS = [
             "voteup_count": 100 - i,
             "comment_count": i,
             "excerpt": f"  卡片 {i} 的摘要 ",
+            "content": f"<p>正文第一段 {i}</p><p>正文第二段 {i}</p>",
             "question": {"title": f"问题C {i}", "id": "1"},
         },
     }
@@ -199,7 +201,7 @@ class FakeTransport:
     def __init__(self, items=None, me=None, login_error=False, answers=None,
                  moments=None, articles=None, pins=None, questions=None,
                  zvideos=None, collections=None, followees=None, contributions=None,
-                 challenge_once=False, force_login=False):
+                 challenge_once=False, force_login=False, hook=None):
         self.items = list(ITEMS if items is None else items)
         self.answers = list(ANSWERS if answers is None else answers)
         self.moments_items = list(MOMENTS if moments is None else moments)
@@ -212,6 +214,7 @@ class FakeTransport:
         self.contributions = list(CONTRIBUTIONS if contributions is None else contributions)
         self.challenge_once = challenge_once
         self.force_login = force_login
+        self.hook = hook
         self.me = me or {"name": "张三", "url_token": USER, "id": "u1"}
         self.login_error = login_error
         self.calls = []
@@ -226,6 +229,8 @@ class FakeTransport:
     def request(self, method, url, headers=None, timeout=15):
         headers = dict(headers or {})
         self.calls.append({"url": url, "headers": headers})
+        if self.hook:
+            self.hook(url)
         if self.challenge_once:
             self.challenge_once = False
             return Response(
@@ -285,6 +290,19 @@ class FakeTransport:
             payload = self._page(self.articles, offset, limit, base)
             payload["paging"]["totals"] = len(self.articles)
             return Response(200, {}, json.dumps(payload), url)
+        if path.path.startswith("/api/v4/answers/"):
+            ident = path.path.rsplit("/", 1)[-1]
+            body = {
+                "id": ident,
+                "type": "answer",
+                "content": "<p>完整正文第一段</p><p>完整正文第二段</p>",
+                "excerpt": "完整摘要",
+            }
+            return Response(200, {}, json.dumps(body), url)
+        if path.path.startswith("/api/v4/articles/"):
+            ident = path.path.rsplit("/", 1)[-1]
+            body = {"id": ident, "type": "article", "content": "<p>文章完整正文</p>"}
+            return Response(200, {}, json.dumps(body), url)
         if path.path == f"/api/v4/members/{USER}/questions":
             payload = self._page(self.questions, offset, limit, base)
             return Response(200, {}, json.dumps(payload), url)
@@ -469,6 +487,61 @@ class ActivityCrawlTests(unittest.TestCase):
             self.assertEqual(rows[0]["verb"], "MEMBER_VOTEUP_ANSWER")
             self.assertEqual(rows[0]["created_at"][:4], "2026")
 
+    def test_state_count_matches_rows_written(self):
+        """The计数器 must equal real rows, not re-fetched duplicates from a resumed page."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "a.jsonl")
+            client = self._client(tmp)
+            first = client.export_activities(USER, out, page_size=2, limit=3)
+            self.assertEqual(first["items"], 3)
+            self.assertEqual(first["rows"], 3)
+
+            # resume: the paginator re-reads a page (some ids repeat), so only the
+            # genuinely new rows may be counted
+            second = self._client(tmp).export_activities(USER, out, page_size=2, limit=2)
+            self.assertGreaterEqual(second["items"], 1)
+            with open(out, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            # the resumed page re-yields an already-written row; it must be skipped
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(len({r["id"] for r in rows}), len(rows))
+            self.assertEqual(second["rows"], len(rows))
+
+            with open(out + ".state.json", encoding="utf-8") as fh:
+                state = json.load(fh)
+            self.assertEqual(
+                state["count"], len(rows), "state count must match the file, not fetched items"
+            )
+
+    def test_missing_output_restarts_instead_of_resuming_midhistory(self):
+        """A state file without its JSONL must not resume at a later page."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "a.jsonl")
+            with open(out + ".state.json", "w", encoding="utf-8") as fh:
+                json.dump({"mode": "caught_up", "page_num": 3, "count": 5, "newest_seen": 1}, fh)
+            summary = self._client(tmp).export_activities(USER, out, page_size=2)
+            self.assertTrue(summary["restarted"])
+            self.assertEqual(summary["items"], len(MOMENTS))
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), len(MOMENTS))
+            with open(out + ".state.json", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["count"], len(MOMENTS))
+
+    def test_truncated_output_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "a.jsonl")
+            with open(out, "w", encoding="utf-8") as fh:
+                for item in MOMENTS[:2]:
+                    fh.write(json.dumps({"id": item["id"]}) + "\n")
+            with open(out + ".state.json", "w", encoding="utf-8") as fh:
+                json.dump({"mode": "caught_up", "page_num": 1, "count": 5}, fh)
+            summary = self._client(tmp).export_activities(USER, out, page_size=2)
+            self.assertTrue(summary["restarted"])
+            with open(out, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertEqual(len(rows), len(MOMENTS))
+            self.assertEqual(len({r["id"] for r in rows}), len(MOMENTS))
+
     def test_export_appends_instead_of_overwriting(self):
         """A second (incremental) export must not wipe the history already written."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -632,6 +705,194 @@ class MomentsTests(unittest.TestCase):
         )
 
 
+class GracefulStopTests(unittest.TestCase):
+    """q + Enter / Ctrl+C must stop *safely*: page finished, file complete, state kept."""
+
+    def _client(self, tmp, **kw):
+        return ZhihuClient(
+            session_path=os.path.join(tmp, "s.json"),
+            transport=kw.pop("transport", FakeTransport()),
+            session=ZhihuSession.from_cookie_input(COOKIE),
+            polite_delay=0,
+            autosave=False,
+            **kw,
+        )
+
+    def test_stop_mid_page_keeps_state_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = StopRequest()
+            client = self._client(tmp, stop=stop)
+            state = os.path.join(tmp, "a.jsonl.state.json")
+            stream = client.iter_moments(USER, state_path=state, resume=False)
+            taken = []
+            for item in stream:
+                taken.append(item)
+                if len(taken) == 2:
+                    stop.request("q")
+            self.assertTrue(client.stop_requested)
+            self.assertEqual(len(taken), 2)
+            with open(state, encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.assertEqual(data["count"], 2)
+            # the whole page was consumed, so the next run continues at page 2
+            self.assertEqual(data["page_num"], 2)
+            self.assertEqual(data["mode"], "full", "history walk is unfinished")
+
+            # a later run picks up where it stopped: no duplicates, nothing lost
+            later = self._client(tmp)
+            rest = list(later.iter_moments(USER, state_path=state))
+            self.assertEqual(len(rest), len(MOMENTS) - 2)
+
+    def test_export_reports_stop_and_still_writes_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = StopRequest()
+            stop.request("q")  # already asked to stop before the first page
+            client = self._client(tmp, stop=stop)
+            out = os.path.join(tmp, "a.jsonl")
+            summary = client.export_activities(USER, out)
+            self.assertTrue(summary["stopped"])
+            self.assertEqual(summary["items"], 0)
+            self.assertTrue(os.path.exists(out), "an empty-but-complete file is still written")
+            with open(out + ".state.json", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["count"], 0)
+
+    def test_stop_between_kinds_keeps_finished_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = StopRequest()
+            hits = {"n": 0}
+
+            def hook(url):
+                if "/questions" in url:
+                    stop.request("q")
+
+            client = ZhihuClient(
+                session_path=os.path.join(tmp, "s.json"),
+                transport=FakeTransport(hook=hook),
+                session=ZhihuSession.from_cookie_input(COOKIE),
+                polite_delay=0,
+                autosave=False,
+                stop=stop,
+            )
+            outdir = os.path.join(tmp, "r")
+            summary = client.export_member_content(
+                USER, kinds=("answers", "questions", "zvideos"), outdir=outdir
+            )
+            self.assertTrue(summary["stopped"])
+            self.assertTrue(os.path.exists(os.path.join(outdir, "answers.jsonl")))
+            self.assertFalse(os.path.exists(os.path.join(outdir, "zvideos.jsonl")))
+
+    def test_stop_is_idempotent(self):
+        stop = StopRequest()
+        self.assertFalse(stop.is_set())
+        stop.request("q")
+        stop.request("q")
+        self.assertTrue(stop.is_set())
+        self.assertEqual(stop.reason, "q")
+        stop.clear()
+        self.assertFalse(stop.is_set())
+
+
+class ContentFieldTests(unittest.TestCase):
+    """Every row must carry the body, not just an excerpt."""
+
+    def test_activity_rows_carry_full_content(self):
+        from zhihu_zse96.client import summarize_activity
+
+        row = summarize_activity(MOMENTS[0])
+        self.assertIn("content", row)
+        self.assertEqual(row["content"], "正文第一段 0\n正文第二段 0")
+        self.assertEqual(row["content_html"], "<p>正文第一段 0</p><p>正文第二段 0</p>")
+
+    def test_member_rows_carry_full_content(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        item = {
+            "id": "1",
+            "type": "article",
+            "title": "标题",
+            "created": 1700000000,
+            "content": "<p>甲</p><p>乙 &amp; 丙</p>",
+            "excerpt": "甲 乙",
+        }
+        row = summarize_member_item("articles", item)
+        self.assertEqual(row["content"], "甲\n乙 & 丙")
+        self.assertEqual(row["content_html"], "<p>甲</p><p>乙 &amp; 丙</p>")
+
+    def test_pin_blocks_become_text(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        item = {"id": "9", "type": "pin", "content": [{"content": "第一段"}, {"content": "第二段"}]}
+        row = summarize_member_item("pins", item)
+        self.assertEqual(row["content"], "第一段\n第二段")
+        self.assertNotIn("content_html", row, "blocks have no HTML form")
+
+    def test_missing_content_falls_back_to_excerpt(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        row = summarize_member_item(
+            "questions", {"id": "1", "title": "q", "created": 1, "excerpt": "只有摘要"}
+        )
+        self.assertEqual(row["content"], "只有摘要")
+
+    def test_image_only_bodies_still_carry_content(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        html = '<p></p><figure><noscript><img src="https://pic1.zhimg.com/a_b.jpg"/></noscript></figure>'
+        row = summarize_member_item(
+            "articles", {"id": "2", "type": "article", "title": "t", "created": 1, "content": html}
+        )
+        self.assertEqual(row["images"], ["https://pic1.zhimg.com/a_b.jpg"])
+        self.assertTrue(row["content"].strip(), "image-only body must still say something")
+        self.assertIn("图片", row["content"])
+
+    def test_every_kind_has_content_and_a_source(self):
+        from zhihu_zse96.client import MEMBER_KINDS, summarize_member_item
+
+        fixtures = {
+            "answers": ANSWERS[0],
+            "articles": ARTICLES[0],
+            "pins": PINS[0],
+            "questions": QUESTIONS[0],
+            "zvideos": ZVIDEOS[0],
+            "collections": COLLECTIONS[0],
+            "column-contributions": CONTRIBUTIONS[0]["column"],
+            "followees": FOLLOWEES[0],
+        }
+        self.assertEqual(set(fixtures), set(MEMBER_KINDS))
+        for kind, item in fixtures.items():
+            row = summarize_member_item(kind, item)
+            self.assertIn("content", row, kind)
+            self.assertIn(
+                row["content_source"], {"body", "excerpt", "title", "image", "none"}, kind
+            )
+            self.assertTrue(row["content"].strip(), f"{kind} 的 content 不应为空")
+
+    def test_title_only_kinds_report_title_as_content(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        row = summarize_member_item("questions", QUESTIONS[0])
+        self.assertEqual(row["content"], QUESTIONS[0]["title"])
+        self.assertEqual(row["content_source"], "title")
+
+    def test_exported_activities_jsonl_has_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = ZhihuClient(
+                session_path=os.path.join(tmp, "s.json"),
+                transport=FakeTransport(),
+                session=ZhihuSession.from_cookie_input(COOKIE),
+                polite_delay=0,
+                autosave=False,
+            )
+            out = os.path.join(tmp, "a.jsonl")
+            client.export_activities(USER, out, page_size=2, limit=2)
+            with open(out, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertTrue(rows)
+            for row in rows:
+                self.assertTrue(row["content"].strip())
+                self.assertNotIn("<p", row["content"])
+
+
 class TimeFieldTests(unittest.TestCase):
     """Each kind reads the timestamp field its API actually returns."""
 
@@ -657,6 +918,91 @@ class TimeFieldTests(unittest.TestCase):
         from zhihu_zse96.client import NO_TIME_KINDS
 
         self.assertEqual(set(NO_TIME_KINDS), {"followees"})
+
+
+class TransportEncodingTests(unittest.TestCase):
+    """Never advertise brotli, and recover if the decoder still chokes."""
+
+    def test_requests_transport_asks_gzip_deflate_only(self):
+        import zhihu_zse96.transport as T
+
+        if T.requests is None:
+            self.skipTest("requests not installed")
+        seen = {}
+
+        class FakeSession:
+            headers = {}
+
+            def request(self, method, url, headers=None, timeout=None):
+                seen["headers"] = dict(headers or {})
+
+                class R:
+                    status_code = 200
+                    text = "{}"
+                    url = "u"
+                    cookies = []
+                    headers = {"Content-Type": "application/json"}
+
+                return R()
+
+        tr = T.RequestsTransport.__new__(T.RequestsTransport)
+        tr.session = FakeSession()
+        tr.request("GET", "https://example/", {"Accept": "*/*"})
+        self.assertEqual(seen["headers"].get("Accept-Encoding"), T.ACCEPT_ENCODING)
+        self.assertNotIn("br", seen["headers"]["Accept-Encoding"])
+
+    def test_retry_with_identity_after_decode_error(self):
+        import zhihu_zse96.transport as T
+
+        if T.requests is None:
+            self.skipTest("requests not installed")
+        calls = []
+
+        class FakeSession:
+            headers = {}
+
+            def request(self, method, url, headers=None, timeout=None):
+                calls.append(dict(headers or {}))
+
+                class R:
+                    status_code = 200
+                    text = "{}"
+                    url = "u"
+                    cookies = []
+                    headers = {}
+
+                if headers.get("Accept-Encoding") != "identity":
+                    raise T.requests.exceptions.ContentDecodingError(
+                        "Received response with content-encoding: br, but failed to decode it."
+                    )
+                return R()
+
+        tr = T.RequestsTransport.__new__(T.RequestsTransport)
+        tr.session = FakeSession()
+        resp = tr.request("GET", "https://example/", None)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(calls[0]["Accept-Encoding"], T.ACCEPT_ENCODING)
+        self.assertEqual(calls[1]["Accept-Encoding"], "identity")
+
+    def test_non_decode_errors_are_not_retried(self):
+        import zhihu_zse96.transport as T
+
+        if T.requests is None:
+            self.skipTest("requests not installed")
+        calls = []
+
+        class FakeSession:
+            headers = {}
+
+            def request(self, method, url, headers=None, timeout=None):
+                calls.append(1)
+                raise T.requests.exceptions.ConnectionError("connection reset")
+
+        tr = T.RequestsTransport.__new__(T.RequestsTransport)
+        tr.session = FakeSession()
+        with self.assertRaises(T.requests.exceptions.ConnectionError):
+            tr.request("GET", "https://example/", None)
+        self.assertEqual(len(calls), 1)
 
 
 class LimitParsingTests(unittest.TestCase):
@@ -883,6 +1229,28 @@ class MemberListsTests(unittest.TestCase):
             )
             # questions are 2024 (keep), zvideos 2021 (cut)
             self.assertEqual(summary["per_kind"], {"questions": len(QUESTIONS), "zvideos": 0})
+
+    def test_full_flag_fetches_complete_body(self):
+        from zhihu_zse96.client import summarize_member_item
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [
+                summarize_member_item("answers", item)
+                for item in self._client(tmp).iter_member_list("answers", USER, limit=2, full=True)
+            ]
+            self.assertTrue(rows)
+            for row in rows:
+                self.assertIn("完整正文第一段", row["content"])
+                self.assertEqual(
+                    row["content_html"], "<p>完整正文第一段</p><p>完整正文第二段</p>"
+                )
+
+            preview = [
+                summarize_member_item("answers", item)
+                for item in self._client(tmp).iter_member_list("answers", USER, limit=2)
+            ]
+            for row in preview:
+                self.assertNotIn("完整正文第一段", row["content"])
 
     def test_unknown_kind_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -175,6 +175,16 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   | `column-contributions` | `/api/v4/members/<t>/column-contributions?limit&offset` |
   | `followees` | `/api/v4/members/<t>/followees?limit&offset` |
 
+  每行都带 **`content`**（正文纯文本，段落以换行分隔）：回答/文章来自 `content` 的 HTML，
+  想法来自 `[{content}]` 富文本块；同时保留 `content_html`（原始 HTML）和 `images`
+  （正文里的图片地址），以及 `content_source` 说明这段字是从哪来的：
+  `body`（正文）/ `excerpt`（摘要）/ `title`（该门类只有标题）/ `image`（纯图片，内容为
+  `（图片内容，共 N 张）`）。因此 `content` 在 8 个门类里都不会是空串——只有 `title` 的
+  门类（questions / collections / column-contributions）会把标题放进 `content`。列表接口对长回答只给开头约 200 字且**不置** `content_need_truncated`，
+  要全文就加 `--full`（逐条再取 `/api/v4/answers/<id>`，慢一倍但 content 完整）：
+
+      python3 -m zhihu_zse96 content gong-ge-cheng-52 --outdir result --kinds answers --full --limit 20
+
   **无时间字段的类别默认只取 10 条**：`followees` 没有任何时间戳，`--since/--until`
   对它无从下手，所以默认停在 10 条（CLI 会打一行提示）；要全量就显式写
   `--limit infinite`。这样 `--kinds all --since ...` 能正常收尾，不会被关注列表拖成
@@ -194,17 +204,45 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   想法没有标题，用正文开头 60 字兜底。
 
 续爬状态默认落在 `<out>.state.json`，字段是 `mode`（`full` 走到一半 / `caught_up` 已追平）、
-`offset`、`newest_seen` 和累计条数：
+`offset`/`page_num`、`newest_seen` 和 `count`。`count` 是**输出文件的实际行数**
+（续爬时同一页会被重读，重复行既不写文件也不计入 `count`；早期版本按“抓到的行数”累计，
+导致续爬后 `count` 比文件行数大，已修）：
 
 * 中断后再跑同一命令 → 从存下的 `page_num`/`offset` 继续，不重头；
 * 追平后再跑 → 只取比 `newest_seen` 更新的动态，一碰到旧数据就停（增量更新），
   新记录**追加**到原 JSONL 末尾，不会覆盖已经导出的历史；
-* `--no-resume` 忽略记录，从头抓（会重写文件）。
+* **不要请求 brotli**：`requests` 默认会带 `Accept-Encoding: gzip, deflate, br, zstd`，
+  而 urllib3+`brotli` 在解码某些大响应时会抛
+  `Received response with content-encoding: br, but failed to decode it`。
+  传输层现在固定只发 `gzip, deflate`；万一服务端仍回 `br`，捕获解码错误后用
+  `Accept-Encoding: identity` 重试一次，不会让整轮抓取失败。
+* `--no-resume` 忽略记录，从头抓（会重写文件）；
+* **状态文件只描述它自己的那个输出文件**：如果 JSONL 被删掉或被截短（行数 < 状态里的
+  `count`），续爬会从头开始，并清掉残留的 `.part` 和旧状态，CLI 会打一行
+  “输出文件缺失或与状态不一致，已从头重爬”。否则会出现“只剩后半段、`count` 却是全量”
+  的假象（`data/a.jsonl` 那种情况）。
 
 `--limit` 只限制本次产出条数，状态记录的是“已消费到的位置”，所以下次不会漏条目；
 续爬时同一页会重读，导出端按已有 JSONL 的 id 去重，所以不会写重复行。
 
-### 4) 错误分层
+### 4) 安全退出（q + Enter / Ctrl+C）
+
+长历史爬到一半想停，不要直接杀进程——那会留下半个 `.part`，状态和文件对不上。运行中：
+
+* 按 **`q` 回车**（也认 `quit` / `exit` / `退出`）→ 本次抓取在当前页写完后停止；
+* **Ctrl+C**（SIGINT）、`Ctrl+\\`（SIGQUIT）、`SIGTERM`、`SIGHUP` 同样处理；
+* 再按一次 Ctrl+C 才是强制中断（已写出的行仍留在文件里）。
+
+安全退出的收尾动作与正常结束一致：`.part` 改名为正式文件、续爬状态里
+`count` = 文件实际行数、`mode=full` 记住下一位置，CLI 打印
+
+    收到 q：正在安全退出，本页写完后停止
+    已安全退出（q）：本次写入 14 条，文件累计 14 行；重跑同一条命令即可接着爬
+
+重跑同一条命令就从断点继续（重读的那一页按 id 去重，不会写重复行）。
+只有 stdin 是终端时才会挂 `q` 监听；cron/管道场景下仍可用信号安全退出。
+
+### 5) 错误分层
 
 | 现象 | 含义 | 处理 |
 | --- | --- | --- |
@@ -291,6 +329,9 @@ r(b)  : n[0..3] = b 的大端 32 位字
 | `content --outdir result --kinds all --limit 10` | 通过，8 个文件共 50 行 |
 | `--kinds followees`（无 limit） | 通过，10 条 + 提示；`--limit infinite` 对另一账号取满 82 条 |
 | `--kinds all --since 2026-11-01` | 通过，pins 37 条全部 ≥ 该日期，其余为空，followees 仍 10 条 |
+| `activities --limit 7` 的 `content` | 通过，7 行正文非空（最长 1509 字），`content_html`/`images` 齐全 |
+| `content --kinds answers --full` | 通过，长回答 11790 → 11935 字符（列表接口确实截断） |
+| 大文件文章（10 万字符）导出 | 通过，无乱码；`Accept-Encoding` 固定为 `gzip, deflate` |
 | 带过期 `__zse_ck` | 403 + `zh-zse-ck` 人机校验页；丢弃该 cookie 后放行 |
 
 签名层本身仍然只能声明为“与官方 JS 逐字节对齐”：带上真实 cookie 后服务端接受请求，
