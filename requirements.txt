@@ -1,0 +1,3 @@
+# 签名核心只用标准库（hashlib / os / urllib）。
+# 仅 client.py 在可用时会用 requests 以获得 Cookie 会话；没有它也能跑。
+requests>=2.28
