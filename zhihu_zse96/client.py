@@ -83,6 +83,13 @@ MEMBER_CONTENT_INCLUDE = (
     "content,question,url,author"
 )
 
+#: same fields minus the body -- used by ``--no-content`` so the server never ships
+#: a 100 KB article just for us to throw it away
+MEMBER_EXCERPT_INCLUDE = (
+    "data[*].created_time,updated_time,voteup_count,comment_count,excerpt,title,"
+    "question,url,author"
+)
+
 #: Error codes that mean "the cookie is dead", not "the signature is wrong".
 LOGIN_ERROR_CODES = {100, 401, 40353}
 LOGIN_ERROR_HINTS = ("need_login", "请登录", "登录", "unhuman", "unauthorized")
@@ -704,12 +711,13 @@ class ZhihuClient:
         if kind not in MEMBER_LISTS:
             raise ValueError(f"unknown kind {kind!r}; expected one of {sorted(MEMBER_LISTS)}")
         full = kwargs.pop("full", False)
+        content = kwargs.pop("content", True)
         path_tpl, params, tab = MEMBER_LISTS[kind]
         if kwargs.get("limit") is None and kind in NO_TIME_KINDS:
             kwargs["limit"] = NO_TIME_LIMIT
         params = dict(params or {})
         if params.get("include") is None and "include" in params:
-            params["include"] = MEMBER_CONTENT_INCLUDE
+            params["include"] = MEMBER_CONTENT_INCLUDE if content else MEMBER_EXCERPT_INCLUDE
         path = path_tpl.format(t=url_token)
         unwrap = None
         if kind == "column-contributions":
@@ -746,7 +754,9 @@ class ZhihuClient:
             **kwargs,
         )
         for item in stream:
-            yield self.fetch_full_item(kind, item) if full else item
+            if full and content:
+                item = self.fetch_full_item(kind, item)
+            yield item
 
     def _iter_paged(
         self,
@@ -877,6 +887,7 @@ class ZhihuClient:
         kinds=("answers", "articles", "pins"),
         outdir=None,
         full=False,
+        content=True,
         **kwargs,
     ):
         """Crawl profile lists into JSONL.
@@ -902,8 +913,10 @@ class ZhihuClient:
                 tmp = target + ".part"
                 written = 0
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    for item in self.iter_member_list(kind, url_token, full=full, **kwargs):
-                        row = summarize_member_item(kind, item)
+                    for item in self.iter_member_list(
+                        kind, url_token, full=full, content=content, **kwargs
+                    ):
+                        row = summarize_member_item(kind, item, content=content)
                         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                         written += 1
                 os.replace(tmp, target)
@@ -933,9 +946,12 @@ class ZhihuClient:
         tmp = out_path + ".part"
         with open(tmp, "w", encoding="utf-8") as fh:
             for kind in kinds:
-                for item in self.iter_member_list(kind, url_token, full=full, **kwargs):
+                for item in self.iter_member_list(
+                    kind, url_token, full=full, content=content, **kwargs
+                ):
                     fh.write(
-                        json.dumps(summarize_member_item(kind, item), ensure_ascii=False) + "\n"
+                        json.dumps(summarize_member_item(kind, item, content=content), ensure_ascii=False)
+                        + "\n"
                     )
                     written += 1
                     per_kind[kind] = per_kind.get(kind, 0) + 1
@@ -953,6 +969,7 @@ class ZhihuClient:
         until=None,
         state_path=None,
         summarize=True,
+        content=True,
         resume=True,
         append=None,
         source="moments",
@@ -1046,7 +1063,7 @@ class ZhihuClient:
                 )
             )
             for item in stream:
-                record = summarize_activity(item) if summarize else item
+                record = summarize_activity(item, content=content) if summarize else item
                 if append and record.get("id") in known:
                     continue
                 known.add(record.get("id"))
@@ -1219,8 +1236,11 @@ def _clean_text(value):
     return re.sub(r"\s+", " ", value).strip()
 
 
-def summarize_member_item(kind, item):
-    """Uniform row for answers / articles / pins / questions / zvideos / ..."""
+def summarize_member_item(kind, item, content=True):
+    """Uniform row for answers / articles / pins / questions / zvideos / ...
+
+    ``content=False`` omits the body columns (``content``/``content_html``/``images``).
+    """
     item = item or {}
     created = created_ts(item, kind)
     text = ""
@@ -1230,9 +1250,10 @@ def summarize_member_item(kind, item):
             b.get("content", "") for b in blocks if isinstance(b, dict) and b.get("content")
         )
     full_text, full_html = _extract_content(item)
-    text = _clean_text(
-        text or full_text or item.get("excerpt") or item.get("description") or item.get("headline")
-    )
+    fallback = item.get("excerpt") or item.get("description") or item.get("headline") or ""
+    # with --no-content the body is never requested, so the excerpt must not be built
+    # from it either (the API's own excerpt is what the user asked for)
+    text = _clean_text(text or (full_text if content else "") or fallback)
     title = item.get("title") or ""
     if kind == "answers":
         # an answer's headline is the question it answers
@@ -1241,12 +1262,12 @@ def summarize_member_item(kind, item):
         title = item.get("name") or ""
     if not title:
         title = text[:60]
-    content, content_source = full_text, "body"
-    if not content:
-        content, content_source = text, "excerpt"
-    if not content:
-        content, content_source = title, "title"
-    if not content:
+    body, content_source = full_text, "body"
+    if not body:
+        body, content_source = text, "excerpt"
+    if not body:
+        body, content_source = title, "title"
+    if not body:
         content_source = "none"
     row = {
         "kind": kind,
@@ -1257,12 +1278,12 @@ def summarize_member_item(kind, item):
         else None,
         "title": title,
         "excerpt": text[:200],
-        "content": content,
+        "content": body,
         "content_source": content_source,
         "url": canonical_url(item),
         "author": (item.get("author") or {}).get("name"),
     }
-    if full_html:
+    if full_html and content:
         row["content_html"] = full_html
         images = _images_in(full_html)
         if images:
@@ -1273,6 +1294,9 @@ def summarize_member_item(kind, item):
                 row["content_source"] = "image"
     if item.get("content_need_truncated"):
         row["content_truncated"] = True
+    if not content:
+        for key in ("content", "content_source", "content_html", "images", "content_truncated"):
+            row.pop(key, None)
     for key in (
         "url_token",
         "name",
@@ -1325,20 +1349,21 @@ def canonical_url(target):
     return raw
 
 
-def summarize_activity(item):
-    """Flatten an activity/moment row into a compact, uniform record."""
+def summarize_activity(item, content=True):
+    """Flatten an activity/moment row into a compact, uniform record.
+
+    ``content=False`` drops the body (``content``/``content_html``/``images``) and keeps
+    only the excerpt, which is what ``--no-content`` asks for.
+    """
     target = item.get("target") or {}
     actor = item.get("actor") or target.get("author") or {}
     question = target.get("question") or {}
     created = item.get("created_time") or target.get("created_time")
     title = target.get("title") or question.get("title") or ""
-    body = (
-        target.get("excerpt")
-        or target.get("excerpt_new")
-        or target.get("content")
-        or target.get("preview_text")
-        or ""
-    )
+    body = target.get("excerpt") or target.get("excerpt_new") or target.get("preview_text") or ""
+    if content or not body:
+        # --no-content: still fall back to the body for pins, which have no excerpt
+        body = body or target.get("content") or ""
     if isinstance(body, list):  # pins store rich text as [{"content": ...}, ...]
         body = " ".join(
             part.get("content", "") if isinstance(part, dict) else str(part) for part in body
@@ -1352,12 +1377,12 @@ def summarize_activity(item):
     full_text, full_html = _extract_content(target)
     if not title:
         title = (full_text or text)[:60]  # pins/articles: show the opening words
-    content, content_source = full_text, "body"
-    if not content:
-        content, content_source = text, "excerpt"
-    if not content:
-        content, content_source = title, "title"
-    if not content:
+    body, content_source = full_text, "body"
+    if not body:
+        body, content_source = text, "excerpt"
+    if not body:
+        body, content_source = title, "title"
+    if not body:
         content_source = "none"
     row = {
         "id": item.get("id"),
@@ -1372,13 +1397,13 @@ def summarize_activity(item):
         "author": actor.get("name"),
         "title": title,
         "excerpt": text[:200],
-        "content": content,
+        "content": body,
         "content_source": content_source,
         "url": canonical_url(target),
         "voteup_count": target.get("voteup_count"),
         "comment_count": target.get("comment_count"),
     }
-    if full_html:
+    if full_html and content:
         row["content_html"] = full_html
         images = _images_in(full_html)
         if images:
@@ -1389,4 +1414,7 @@ def summarize_activity(item):
                 row["content_source"] = "image"
     if target.get("content_need_truncated"):
         row["content_truncated"] = True
+    if not content:
+        for key in ("content", "content_source", "content_html", "images", "content_truncated"):
+            row.pop(key, None)
     return row

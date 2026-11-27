@@ -181,9 +181,19 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   `body`（正文）/ `excerpt`（摘要）/ `title`（该门类只有标题）/ `image`（纯图片，内容为
   `（图片内容，共 N 张）`）。因此 `content` 在 8 个门类里都不会是空串——只有 `title` 的
   门类（questions / collections / column-contributions）会把标题放进 `content`。列表接口对长回答只给开头约 200 字且**不置** `content_need_truncated`，
-  要全文就加 `--full`（逐条再取 `/api/v4/answers/<id>`，慢一倍但 content 完整）：
+  要全文就加 `--full`（逐条再取 `/api/v4/answers/<id>`，慢一倍但 content 完整）；
+  反过来要小文件就加 `--no-content`（见下）：
 
       python3 -m zhihu_zse96 content gong-ge-cheng-52 --outdir result --kinds answers --full --limit 20
+
+  **默认抓 `content`，可用 `--no-content` 关掉。** 关掉后行里不再有
+  `content`/`content_html`/`images`/`content_source`，只留 `excerpt`（接口自带的摘要）；
+  更关键的是列表请求的 `include` 里也不再带 `content` 字段，服务器根本不会传正文。
+  实测同样 3 篇文章：**705 KB → 1.7 KB**；10 条动态 34 KB → 7 KB。`--no-content` 与
+  `--full` 同时给时以前者为准（CLI 会提示 `--full` 被忽略）。
+
+      python3 -m zhihu_zse96 content gong-ge-cheng-52 --outdir result --kinds all --no-content
+      python3 -m zhihu_zse96 activities gong-ge-cheng-52 --out data/a.jsonl --no-content
 
   **无时间字段的类别默认只取 10 条**：`followees` 没有任何时间戳，`--since/--until`
   对它无从下手，所以默认停在 10 条（CLI 会打一行提示）；要全量就显式写
@@ -332,6 +342,7 @@ r(b)  : n[0..3] = b 的大端 32 位字
 | `activities --limit 7` 的 `content` | 通过，7 行正文非空（最长 1509 字），`content_html`/`images` 齐全 |
 | `content --kinds answers --full` | 通过，长回答 11790 → 11935 字符（列表接口确实截断） |
 | 大文件文章（10 万字符）导出 | 通过，无乱码；`Accept-Encoding` 固定为 `gzip, deflate` |
+| `--no-content` | 通过：3 篇文章 705 KB → 1.7 KB，10 条动态 34 KB → 7 KB，`include` 不再请求 content |
 | 带过期 `__zse_ck` | 403 + `zh-zse-ck` 人机校验页；丢弃该 cookie 后放行 |
 
 签名层本身仍然只能声明为“与官方 JS 逐字节对齐”：带上真实 cookie 后服务端接受请求，

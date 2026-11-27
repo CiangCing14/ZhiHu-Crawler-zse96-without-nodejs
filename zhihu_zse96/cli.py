@@ -287,6 +287,7 @@ def cmd_activities(args):
                 until=until,
                 state_path=state_path,
                 summarize=not args.raw,
+                content=not args.no_content,
                 source=args.source,
             )
         except SessionExpired:
@@ -338,7 +339,7 @@ def cmd_activities(args):
         for item in stream:
             from .client import summarize_activity
 
-            record = item if args.raw else summarize_activity(item)
+            record = item if args.raw else summarize_activity(item, content=not args.no_content)
             print(json.dumps(record, ensure_ascii=False))
             produced += 1
     except SessionExpired as exc:
@@ -366,6 +367,8 @@ def cmd_content(args):
     if not kinds:
         print(f"抓取失败: 未指定类型，可选 {', '.join(MEMBER_KINDS)}", file=sys.stderr)
         return EXIT_FAIL
+    if args.no_content and args.full:
+        print("提示: --no-content 已生效，--full 被忽略", file=sys.stderr)
     if not args.out and not args.outdir:
         print("抓取失败: 需要 --outdir DIR（每类一个文件）或 --out FILE（合并一个文件）",
               file=sys.stderr)
@@ -384,6 +387,7 @@ def cmd_content(args):
             state_path=state_path,
             resume=args.resume,
             full=args.full,
+            content=not args.no_content,
         )
     except SessionExpired as exc:
         print(_session_hint(exc), file=sys.stderr)
@@ -502,6 +506,11 @@ def build_parser():
     act.add_argument("--until", help="结束时间（更晚的跳过）")
     act.add_argument("--state", help="续爬状态文件；默认 <out>.state.json")
     act.add_argument("--no-resume", dest="resume", action="store_false", help="忽略已有进度")
+    act.add_argument(
+        "--no-content",
+        action="store_true",
+        help="不抓正文（只保留 excerpt/标题，文件小很多；配合 --raw 时无效果）",
+    )
     act.add_argument("--raw", action="store_true", help="输出原始 JSON 而不是摘要")
     act.add_argument(
         "--source",
@@ -515,6 +524,11 @@ def build_parser():
     q.add_argument("user", help="用户 url_token")
     q.add_argument("--outdir", help="输出目录：每个类型一个文件，如 result/zvideos.jsonl")
     q.add_argument("--out", help="合并到单个 JSONL（带 kind 列）")
+    q.add_argument(
+        "--no-content",
+        action="store_true",
+        help="不抓正文：只保留 excerpt/标题，且列表接口不再请求 content 字段（文件小很多）",
+    )
     q.add_argument(
         "--full",
         action="store_true",

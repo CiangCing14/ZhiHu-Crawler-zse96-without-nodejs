@@ -893,6 +893,69 @@ class ContentFieldTests(unittest.TestCase):
                 self.assertNotIn("<p", row["content"])
 
 
+class ContentSwitchTests(unittest.TestCase):
+    """``--no-content`` must drop the body AND stop requesting it."""
+
+    def _client(self, tmp, **kw):
+        return ZhihuClient(
+            session_path=os.path.join(tmp, "s.json"),
+            transport=kw.pop("transport", FakeTransport()),
+            session=ZhihuSession.from_cookie_input(COOKIE),
+            polite_delay=0,
+            autosave=False,
+            **kw,
+        )
+
+    def test_summary_without_content_has_no_body_columns(self):
+        from zhihu_zse96.client import summarize_activity, summarize_member_item
+
+        item = {"id": "1", "type": "article", "title": "t", "created": 1,
+                "content": "<p>正文</p>", "excerpt": "摘要"}
+        row = summarize_member_item("articles", item, content=False)
+        for key in ("content", "content_html", "content_source", "images"):
+            self.assertNotIn(key, row)
+        self.assertEqual(row["excerpt"], "摘要")
+
+        act = summarize_activity(MOMENTS[0], content=False)
+        self.assertNotIn("content", act)
+        self.assertNotIn("content_html", act)
+        self.assertTrue(act["excerpt"])
+
+    def test_list_request_omits_content_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = FakeTransport()
+            list(self._client(tmp, transport=tr).iter_member_list("articles", USER, limit=1,
+                                                                 content=False))
+            url = tr.calls[-1]["url"]
+            self.assertIn("include=", url)
+            self.assertNotIn("content%2Cquestion", url)
+            self.assertIn("excerpt", url)
+
+    def test_export_writes_small_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = os.path.join(tmp, "r")
+            summary = self._client(tmp).export_member_content(
+                USER, kinds=("articles",), outdir=outdir, content=False
+            )
+            self.assertEqual(summary["per_kind"]["articles"], len(ARTICLES))
+            with open(os.path.join(outdir, "articles.jsonl"), encoding="utf-8") as fh:
+                for line in fh:
+                    row = json.loads(line)
+                    self.assertNotIn("content", row)
+                    self.assertNotIn("content_html", row)
+
+    def test_activities_export_without_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "a.jsonl")
+            self._client(tmp).export_activities(USER, out, content=False)
+            with open(out, encoding="utf-8") as fh:
+                rows = [json.loads(line) for line in fh]
+            self.assertTrue(rows)
+            for row in rows:
+                self.assertNotIn("content", row)
+                self.assertIn("excerpt", row)
+
+
 class TimeFieldTests(unittest.TestCase):
     """Each kind reads the timestamp field its API actually returns."""
 
