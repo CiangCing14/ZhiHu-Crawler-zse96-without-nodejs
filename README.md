@@ -160,6 +160,13 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   `paging.next` 带 `offset` 毫秒时间戳 + `page_num`）。老的
   `/api/v4/members/<token>/activities` 仍返回 200，但 `data` 恒为空，别再用它；
   `--source v4` 只作对照。
+* **`activities` 抓到的正文就是全文，不需要 `--full`（也没有这个参数）。** 把动态里每条
+  `target.content` 与详情接口 `/api/v4/answers|articles/<id>` 逐条比对：抽出的**纯文本逐字
+  相同**；HTML 长度偶有差异，只是因为图片地址写法不同（动态用 `v2-xxx_b.jpg` 原图，详情用
+  `50/v2-xxx_720w.jpg?source=...` 缩略图），把 `<img>` 标签抹平后两段 HTML 完全一致。
+  少数 `feed` 推荐卡片接口本身不带正文（`content_source` 标成 `excerpt`/`title`），那是接口本身
+  就没有正文，不是被截断——想连这些也回源补正文，才需要在 `activities` 上另做 `--full`。
+  `--full` 只对下面的 `content` 子命令有意义：那条路走个人页列表接口，长回答只给开头约 200 字。
 * 每页都重新签名（IV 随机）、`created_time` 去重、限速 `polite_delay`
   （默认 0.35s + 抖动）、写文件先落 `.part` 再原子改名。
 * 八个门类各走自己的接口（都按 `offset` 翻页，`paging.next` 决定下一页）：
@@ -180,8 +187,9 @@ print(api.export_member_content("zhihuadmin", "data/content.jsonl",
   （正文里的图片地址），以及 `content_source` 说明这段字是从哪来的：
   `body`（正文）/ `excerpt`（摘要）/ `title`（该门类只有标题）/ `image`（纯图片，内容为
   `（图片内容，共 N 张）`）。因此 `content` 在 8 个门类里都不会是空串——只有 `title` 的
-  门类（questions / collections / column-contributions）会把标题放进 `content`。列表接口对长回答只给开头约 200 字且**不置** `content_need_truncated`，
-  要全文就加 `--full`（逐条再取 `/api/v4/answers/<id>`，慢一倍但 content 完整）；
+  门类（questions / collections / column-contributions）会把标题放进 `content`。`content` 子命令的列表接口对长回答只给开头约 200 字且**不置** `content_need_truncated`，
+  要全文就加 `--full`（逐条再取 `/api/v4/answers/<id>`，慢一倍但 `content` 完整；只有 `content`
+  子命令需要，`activities` 不用）；
   反过来要小文件就加 `--no-content`（见下）：
 
       python3 -m zhihu_zse96 content gong-ge-cheng-52 --outdir result --kinds answers --full --limit 20
